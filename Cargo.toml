@@ -1,0 +1,24 @@
+[package]
+name = "libucl-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A safe, dependency-free Rust port of the libucl Universal Configuration Language parser (vstakhov/libucl 0.9.4)"
+license = "BSD-2-Clause"
+publish = false
+
+[lib]
+name = "libucl_rs"
+path = "src/lib.rs"
+
+[features]
+default = ["c-oracle"]
+c-oracle = []
+
+[dev-dependencies]
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[workspace]

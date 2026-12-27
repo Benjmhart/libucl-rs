@@ -135,6 +135,9 @@ pub struct Map {
     /// Per entry: C's `UCL_OBJECT_NEED_KEY_ESCAPE` flag (CONFIG and YAML
     /// print the key raw when it is unset).
     escape: Vec<bool>,
+    /// Whether key matching and grouping are ASCII case-insensitive, mirroring
+    /// C's `ucl_hash_t->caseless` (`UCL_PARSER_KEY_LOWERCASE`).
+    caseless: bool,
 }
 
 /// C's `ucl_object_insert_key` rule: a key needs escaping when it contains a
@@ -152,6 +155,25 @@ impl Map {
         Self {
             entries: Vec::with_capacity(cap),
             escape: Vec::with_capacity(cap),
+            caseless: false,
+        }
+    }
+
+    /// Set whether key lookup and grouping are ASCII case-insensitive.
+    pub fn set_caseless(&mut self, caseless: bool) {
+        self.caseless = caseless;
+    }
+
+    /// Whether key lookup and grouping are ASCII case-insensitive.
+    pub fn is_caseless(&self) -> bool {
+        self.caseless
+    }
+
+    fn key_matches(&self, a: &[u8], b: &[u8]) -> bool {
+        if self.caseless {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
         }
     }
 
@@ -190,16 +212,23 @@ impl Map {
         let key = key.as_ref();
         self.entries
             .iter()
-            .find(|(k, _)| k.as_slice() == key)
+            .find(|(k, _)| self.key_matches(k.as_slice(), key))
             .map(|(_, v)| v)
     }
 
     /// Look up the first value associated with `key`, mutably.
     pub fn get_mut(&mut self, key: impl AsRef<[u8]>) -> Option<&mut Object> {
         let key = key.as_ref();
+        let caseless = self.caseless;
         self.entries
             .iter_mut()
-            .find(|(k, _)| k.as_slice() == key)
+            .find(|(k, _)| {
+                if caseless {
+                    k.as_slice().eq_ignore_ascii_case(key)
+                } else {
+                    k.as_slice() == key
+                }
+            })
             .map(|(_, v)| v)
     }
 
@@ -213,7 +242,7 @@ impl Map {
         let key = key.as_ref();
         self.entries
             .iter()
-            .filter(|(k, _)| k.as_slice() == key)
+            .filter(|(k, _)| self.key_matches(k.as_slice(), key))
             .map(|(_, v)| v)
             .collect()
     }
@@ -228,7 +257,12 @@ impl Map {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for (k, _) in &self.entries {
-            if seen.insert(k.as_slice()) {
+            let norm = if self.caseless {
+                k.to_ascii_lowercase()
+            } else {
+                k.clone()
+            };
+            if seen.insert(norm) {
                 out.push(k.clone());
             }
         }
@@ -236,20 +270,48 @@ impl Map {
     }
 }
 
-/// Look up a value by a dotted/slash-separated path, mirroring
+/// Parse an unsigned base-10 array index matching C's `strtoul(part, &end, 10)`
+/// as used in `ucl_object_lookup_path_char` (entire component must be consumed
+/// and fit in `u32`).
+fn parse_path_index(part: &str) -> Option<usize> {
+    let s =
+        part.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for b in digits.bytes() {
+        val = val.saturating_mul(10).saturating_add((b - b'0') as u64);
+    }
+    let ul = if neg { val.wrapping_neg() } else { val };
+    Some((ul as u32) as usize)
+}
+
+/// Look up a value by a dot-separated path, mirroring
 /// `ucl_object_lookup_path`.
 pub fn lookup_path<'a>(root: &'a Object, path: &str) -> Option<&'a Object> {
     let mut cur = root;
-    for part in path.split('/') {
+    let mut found = None;
+    for part in path.split('.') {
         if part.is_empty() {
             continue;
         }
-        cur = match cur {
+        let next = match cur {
+            Object::Array(arr) => {
+                let idx = parse_path_index(part)?;
+                arr.get(idx)?
+            }
             Object::Map(m) => m.get(part)?,
             _ => return None,
         };
+        cur = next;
+        found = Some(next);
     }
-    Some(cur)
+    found
 }
 
 impl Object {
@@ -429,7 +491,7 @@ mod tests {
         let mut outer = Map::new();
         outer.insert("sec", Object::Map(inner));
         let root = Object::Map(outer);
-        assert_eq!(lookup_path(&root, "sec/x"), Some(&Object::Integer(7)));
-        assert_eq!(lookup_path(&root, "sec/missing"), None);
+        assert_eq!(lookup_path(&root, "sec.x"), Some(&Object::Integer(7)));
+        assert_eq!(lookup_path(&root, "sec.missing"), None);
     }
 }

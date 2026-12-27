@@ -4,29 +4,24 @@
 //! bitflag table. The parser uses them to decide what can start a key, what is
 //! whitespace, what ends a value, and which characters are special in strings.
 
-/// Whitespace: space, tab, LF, CR, FF, VT.
+/// Whitespace: space, tab.
 pub fn is_whitespace(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'\x0b')
+    test(c, flag::WHITESPACE)
 }
 
 /// Whitespace that also separates/terminates a value in UCL mode.
 pub fn is_whitespace_unsafe(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b'\x0b')
+    test(c, flag::WHITESPACE_UNSAFE)
 }
 
 /// A character that can start an unquoted key.
 pub fn is_key_start(c: u8) -> bool {
-    matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'/' | b'-' | b'.' | b'0'..=b'9' | b'_') || c >= 0x80
+    test(c, flag::KEY_START)
 }
 
 /// A character that can appear inside an unquoted key.
 pub fn is_key_char(c: u8) -> bool {
-    is_key_start(c)
-        || matches!(
-            c,
-            b'%' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b'<' | b'>' | b'?' | b'@'
-        )
-        || c >= 0x80
+    test(c, flag::KEY)
 }
 
 /// A digit.
@@ -39,48 +34,39 @@ pub fn is_hex_digit(c: u8) -> bool {
     c.is_ascii_hexdigit()
 }
 
-/// A character that can start a value.
+/// A character that can start a numeric value.
 pub fn is_value_digit_start(c: u8) -> bool {
-    matches!(c, b'-' | b'.' | b'0'..=b'9' | b'+')
+    test(c, flag::VALUE_DIGIT_START)
 }
 
 /// A character that can appear in a value string.
 pub fn is_value_str(c: u8) -> bool {
-    // Most printable characters are value-str characters.
-    !is_whitespace(c)
-        && !matches!(
-            c,
-            b'"' | b'#' | b';' | b',' | b'{' | b'}' | b'[' | b']' | b':' | b'='
-        )
+    test(c, flag::VALUE_STR)
 }
 
 /// A value-terminating character in UCL mode.
 pub fn is_value_end(c: u8) -> bool {
-    matches!(c, b';' | b',' | b'\n' | b'\r' | b'\x0b' | b'\x0c' | b'\0')
+    test(c, flag::VALUE_END)
 }
 
 /// A key-separating character.
 pub fn is_key_sep(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | b':' | b'=')
+    test(c, flag::KEY_SEP)
 }
 
 /// Characters that must be escaped in a JSON string.
 pub fn is_json_unsafe(c: u8) -> bool {
-    matches!(
-        c,
-        b'\n' | b'\r' | b'\t' | b'\x08' | b'\x0c' | b'\x0b' | b'\\' | b'"' | b'\0'
-    )
+    test(c, flag::JSON_UNSAFE)
 }
 
 /// Characters not allowed at all.
 pub fn is_denied(c: u8) -> bool {
-    // Control characters below 0x20 other than the common whitespace ones.
-    c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c')
+    test(c, flag::DENIED)
 }
 
-/// Characters that terminate an unquoted value.
+/// Characters that terminate or require escaping in UCL mode.
 pub fn is_ucl_unsafe(c: u8) -> bool {
-    matches!(c, b';' | b',' | b'\n' | b'\r' | b'\0' | b'\t' | b' ' | b'{')
+    test(c, flag::UCL_UNSAFE)
 }
 
 /// Bit flags of upstream's `ucl_chartable` (`enum ucl_character_type`).
@@ -139,7 +125,9 @@ mod tests {
     #[test]
     fn classification_smoke() {
         assert!(is_whitespace(b' '));
-        assert!(is_whitespace(b'\n'));
+        assert!(is_whitespace(b'\t'));
+        assert!(!is_whitespace(b'\n'));
+        assert!(is_whitespace_unsafe(b'\n'));
         assert!(!is_whitespace(b'a'));
         assert!(is_digit(b'5'));
         assert!(!is_digit(b'x'));

@@ -347,11 +347,17 @@ fn write_rust_tree(obj: &libucl_rs::object::Object, out: &mut String) {
             let mut groups: Vec<Vec<(usize, &[u8], &Object)>> = Vec::new();
             let mut index: std::collections::HashMap<Vec<u8>, usize> =
                 std::collections::HashMap::new();
+            let caseless = map.is_caseless();
             for (i, (k, v)) in map.entries().iter().enumerate() {
-                match index.get(k.as_slice()) {
+                let norm = if caseless {
+                    k.to_ascii_lowercase()
+                } else {
+                    k.clone()
+                };
+                match index.get(&norm) {
                     Some(&slot) => groups[slot].push((i, k.as_slice(), v)),
                     None => {
-                        index.insert(k.clone(), groups.len());
+                        index.insert(norm, groups.len());
                         groups.push(vec![(i, k.as_slice(), v)]);
                     }
                 }

@@ -274,8 +274,7 @@ impl Map {
 /// as used in `ucl_object_lookup_path_char` (entire component must be consumed
 /// and fit in `u32`).
 fn parse_path_index(part: &str) -> Option<usize> {
-    let s =
-        part.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let s = part.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
     let (neg, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),

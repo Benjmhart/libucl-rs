@@ -118,7 +118,7 @@ fn lookup_path_matches_c() {
 #[test]
 fn caseless_escaped_uppercase_key_merges_with_lowercase() {
     let cases: &[&[u8]] = &[br#""\u0041"=1;a=2"#, br#"a=1;"\u0041"=2"#];
-    let specs: Vec<(bool, bool, Vec<(&str, &str)>, String)> = cases
+    let specs: Vec<common::FlagSpec<'_>> = cases
         .iter()
         .map(|doc| (true, true, vec![], hex(doc)))
         .collect();

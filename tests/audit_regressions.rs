@@ -136,9 +136,10 @@ fn caseless_escaped_uppercase_key_merges_with_lowercase() {
 
 #[test]
 fn deep_nesting_1000_ucl_and_msgpack_matches_c_without_stack_overflow() {
+    // Depth near MAX_DEPTH needs more than the 2 MiB test-thread stack in debug builds.
     std::thread::Builder::new()
         .name("deep_nesting_1000".into())
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(8 * 1024 * 1024)
         .spawn(|| {
             let depth = 1000usize;
             let mut ucl = vec![b'['; depth];
@@ -158,7 +159,7 @@ fn deep_nesting_1000_ucl_and_msgpack_matches_c_without_stack_overflow() {
             let r_mp = common::run_rust_mp2(&mp);
             assert_eq!(r_mp, c_mp, "depth-1000 msgpack differs from C");
         })
-        .expect("spawn 2 MiB thread")
+        .expect("spawn 8 MiB thread")
         .join()
         .expect("depth-1000 nesting thread panicked");
 }

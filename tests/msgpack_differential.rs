@@ -729,22 +729,31 @@ fn msgpack_negative_int_boundaries_match_c() {
 
 #[test]
 fn msgpack_deep_nesting_is_an_error_not_a_stack_overflow() {
-    let mut deep = vec![0x91u8; 200_000];
-    deep.push(0xc0);
-    let err = libucl_rs::msgpack::parse_msgpack(&deep).expect_err("200k nested arrays");
-    assert!(err.message.contains("nesting too deep"), "{}", err.message);
-    assert!(libucl_rs::msgpack::decode_value(&deep).is_none());
+    // Depth near MAX_DEPTH needs more than the 2 MiB test-thread stack in debug builds.
+    std::thread::Builder::new()
+        .name("msgpack_deep_nesting".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut deep = vec![0x91u8; 200_000];
+            deep.push(0xc0);
+            let err = libucl_rs::msgpack::parse_msgpack(&deep).expect_err("200k nested arrays");
+            assert!(err.message.contains("nesting too deep"), "{}", err.message);
+            assert!(libucl_rs::msgpack::decode_value(&deep).is_none());
 
-    let mut ok = vec![0x91u8; 1000];
-    ok.push(0xc0);
-    let obj = libucl_rs::msgpack::parse_msgpack(&ok).expect("1000 levels parse");
-    let c_line = common::run_c_oracle_mp2(&[hex(&ok)])
-        .pop()
-        .expect("oracle !mp2 line");
-    let r_line = common::run_rust_mp2(&ok);
-    assert_eq!(r_line, c_line, "1000-level nested msgpack differs from C");
-    assert!(!emit_msgpack(&obj).is_empty());
-    assert!(libucl_rs::msgpack::decode_value(&ok).is_some());
+            let mut ok = vec![0x91u8; 1000];
+            ok.push(0xc0);
+            let obj = libucl_rs::msgpack::parse_msgpack(&ok).expect("1000 levels parse");
+            let c_line = common::run_c_oracle_mp2(&[hex(&ok)])
+                .pop()
+                .expect("oracle !mp2 line");
+            let r_line = common::run_rust_mp2(&ok);
+            assert_eq!(r_line, c_line, "1000-level nested msgpack differs from C");
+            assert!(!emit_msgpack(&obj).is_empty());
+            assert!(libucl_rs::msgpack::decode_value(&ok).is_some());
+        })
+        .expect("spawn 8 MiB thread")
+        .join()
+        .expect("msgpack deep nesting thread panicked");
 }
 
 #[test]

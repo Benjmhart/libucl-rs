@@ -1255,49 +1255,61 @@ fn run_single_bytes_floats_and_nesting() -> Counts {
     }
 
     // 5. Deep nesting differential checks within MAX_DEPTH (1024).
-    for depth in [1usize, 16, 64, 256, 512, 1000] {
-        let mut ucl = vec![b'['; depth];
-        ucl.push(b'1');
-        ucl.extend(std::iter::repeat_n(b']', depth));
-        let c_line = run_c_oracle_flags(&[(true, true, vec![], hex(&ucl))])
-            .pop()
-            .expect("oracle line");
-        let r_line = run_rust_flags(true, true, &[], &ucl);
-        assert_eq!(
-            r_line, c_line,
-            "deep UCL depth={depth} differs from C seed={SEED:#x}"
-        );
-        counts.compared += 1;
-
-        let mut mp = vec![0x91u8; depth];
-        mp.push(0xc0);
-        let c_mp_line = run_c_oracle_mp2(&[hex(&mp)]).pop().expect("oracle line");
-        let r_mp_line = run_rust_mp2(&mp);
-        assert_eq!(
-            r_mp_line, c_mp_line,
-            "deep msgpack depth={depth} differs from C seed={SEED:#x}"
-        );
-        counts.compared += 1;
-    }
-
     // 6. Beyond MAX_DEPTH: Rust-only limit checks (not counted as C comparisons).
-    for depth in [2_000usize, 100_000] {
-        let mut ucl = vec![b'['; depth];
-        ucl.push(b'1');
-        ucl.extend(std::iter::repeat_n(b']', depth));
-        let mut parser = Parser::new(true, true);
-        assert!(
-            parser.parse(&ucl).is_err(),
-            "deep UCL depth={depth} expected error seed={SEED:#x}"
-        );
+    // Depth near MAX_DEPTH needs more than the 2 MiB test-thread stack in debug builds.
+    let nesting_compared = std::thread::Builder::new()
+        .name("audit_deep_nesting".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut compared = 0usize;
+            for depth in [1usize, 16, 64, 256, 512, 1000] {
+                let mut ucl = vec![b'['; depth];
+                ucl.push(b'1');
+                ucl.extend(std::iter::repeat_n(b']', depth));
+                let c_line = run_c_oracle_flags(&[(true, true, vec![], hex(&ucl))])
+                    .pop()
+                    .expect("oracle line");
+                let r_line = run_rust_flags(true, true, &[], &ucl);
+                assert_eq!(
+                    r_line, c_line,
+                    "deep UCL depth={depth} differs from C seed={SEED:#x}"
+                );
+                compared += 1;
 
-        let mut mp = vec![0x91u8; depth];
-        mp.push(0xc0);
-        assert!(
-            parse_msgpack(&mp).is_err(),
-            "deep msgpack depth={depth} expected error seed={SEED:#x}"
-        );
-    }
+                let mut mp = vec![0x91u8; depth];
+                mp.push(0xc0);
+                let c_mp_line = run_c_oracle_mp2(&[hex(&mp)]).pop().expect("oracle line");
+                let r_mp_line = run_rust_mp2(&mp);
+                assert_eq!(
+                    r_mp_line, c_mp_line,
+                    "deep msgpack depth={depth} differs from C seed={SEED:#x}"
+                );
+                compared += 1;
+            }
+
+            for depth in [2_000usize, 100_000] {
+                let mut ucl = vec![b'['; depth];
+                ucl.push(b'1');
+                ucl.extend(std::iter::repeat_n(b']', depth));
+                let mut parser = Parser::new(true, true);
+                assert!(
+                    parser.parse(&ucl).is_err(),
+                    "deep UCL depth={depth} expected error seed={SEED:#x}"
+                );
+
+                let mut mp = vec![0x91u8; depth];
+                mp.push(0xc0);
+                assert!(
+                    parse_msgpack(&mp).is_err(),
+                    "deep msgpack depth={depth} expected error seed={SEED:#x}"
+                );
+            }
+            compared
+        })
+        .expect("spawn 8 MiB thread")
+        .join()
+        .expect("deep nesting thread panicked");
+    counts.compared += nesting_compared;
 
     // 7. Large flat string (100 KB) matches C within time limit.
     let big_str = format!("s = \"{}\";", "a".repeat(100_000)).into_bytes();

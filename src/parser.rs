@@ -755,72 +755,32 @@ impl Parser {
             .is_some_and(|st| matches!(self.nodes[st.node].val, Val::Arr(_)))
     }
 
-    /// Convert the arena tree rooted at `id` into an [`Object`] iteratively so
-    /// deeply nested documents never overflow the call stack.
-    fn build(&mut self, root: usize) -> Object {
-        enum Frame {
-            Enter(usize),
-            FinishArray(usize),
-            FinishMap(usize, Vec<(Vec<u8>, bool)>, bool),
-        }
-        let mut work = vec![Frame::Enter(root)];
-        let mut values: Vec<Object> = Vec::new();
-        let caseless = self.lowercase_keys;
-
-        while let Some(frame) = work.pop() {
-            match frame {
-                Frame::Enter(id) => {
-                    let val = std::mem::replace(&mut self.nodes[id].val, Val::Null);
-                    match val {
-                        Val::Null => values.push(Object::Null),
-                        Val::Bool(b) => values.push(Object::Boolean(b)),
-                        Val::Int(i) => values.push(Object::Integer(i)),
-                        Val::Float(f) => values.push(Object::Float(Float::new(f))),
-                        Val::Str(s, StrKind::Plain) => values.push(Object::String(s)),
-                        Val::Str(s, StrKind::Squoted) => values.push(Object::SquotedString(s)),
-                        Val::Str(s, StrKind::Multiline) => values.push(Object::MultilineString(s)),
-                        Val::Arr(items) => {
-                            let len = items.len();
-                            work.push(Frame::FinishArray(len));
-                            for nid in items.into_iter().rev() {
-                                work.push(Frame::Enter(nid));
-                            }
-                        }
-                        Val::Obj(obj) => {
-                            let mut meta = Vec::new();
-                            let mut child_ids = Vec::new();
-                            for chain in obj.entries {
-                                for nid in chain {
-                                    let key = std::mem::take(&mut self.nodes[nid].key);
-                                    let escape = self.nodes[nid].escape_key;
-                                    meta.push((key, escape));
-                                    child_ids.push(nid);
-                                }
-                            }
-                            work.push(Frame::FinishMap(meta.len(), meta, caseless));
-                            for nid in child_ids.into_iter().rev() {
-                                work.push(Frame::Enter(nid));
-                            }
-                        }
-                    }
-                }
-                Frame::FinishArray(len) => {
-                    let start = values.len() - len;
-                    let items = values.drain(start..).collect();
-                    values.push(Object::Array(items));
-                }
-                Frame::FinishMap(len, meta, caseless) => {
-                    let start = values.len() - len;
-                    let mut map = Map::with_capacity(len);
-                    map.set_caseless(caseless);
-                    for ((key, escape), value) in meta.into_iter().zip(values.drain(start..)) {
+    /// Convert the arena tree rooted at `id` into an [`Object`].
+    fn build(&mut self, id: usize) -> Object {
+        let val = std::mem::replace(&mut self.nodes[id].val, Val::Null);
+        match val {
+            Val::Null => Object::Null,
+            Val::Bool(b) => Object::Boolean(b),
+            Val::Int(i) => Object::Integer(i),
+            Val::Float(f) => Object::Float(Float::new(f)),
+            Val::Str(s, StrKind::Plain) => Object::String(s),
+            Val::Str(s, StrKind::Squoted) => Object::SquotedString(s),
+            Val::Str(s, StrKind::Multiline) => Object::MultilineString(s),
+            Val::Arr(items) => Object::Array(items.into_iter().map(|i| self.build(i)).collect()),
+            Val::Obj(obj) => {
+                let mut map = Map::with_capacity(obj.entries.len());
+                map.set_caseless(self.lowercase_keys);
+                for chain in obj.entries {
+                    for nid in chain {
+                        let key = std::mem::take(&mut self.nodes[nid].key);
+                        let escape = self.nodes[nid].escape_key;
+                        let value = self.build(nid);
                         map.insert_flagged(key, value, escape);
                     }
-                    values.push(Object::Map(map));
                 }
+                Object::Map(map)
             }
         }
-        values.pop().expect("root object was built")
     }
 
     // ----- variables (ucl_check_variable* / ucl_expand_*) -----

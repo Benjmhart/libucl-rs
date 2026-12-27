@@ -303,7 +303,6 @@ pub fn run_rust_msgpack_hex(hex_input: &str) -> Result<String, String> {
 /// C oracle's `print_tree`, including IEEE-754 float bits.
 #[allow(dead_code)]
 pub fn rust_tree(obj: &libucl_rs::object::Object) -> String {
-    use libucl_rs::object::Object;
     let mut out = String::new();
     write_rust_tree(obj, &mut out);
     out
@@ -406,9 +405,13 @@ pub fn format_vars_spec(vars: &[(&str, &str)]) -> String {
         .join(",")
 }
 
+/// Specification for a `!f` oracle query: `(disable_macro, lowercase_keys, vars, doc_hex)`.
+#[allow(dead_code)]
+pub type FlagSpec<'a> = (bool, bool, Vec<(&'a str, &'a str)>, String);
+
 /// Run the C oracle with explicit flags and variables (`!f`).
 #[allow(dead_code)]
-pub fn run_c_oracle_flags(specs: &[(bool, bool, Vec<(&str, &str)>, String)]) -> Vec<String> {
+pub fn run_c_oracle_flags(specs: &[FlagSpec<'_>]) -> Vec<String> {
     let lines: Vec<String> = specs
         .iter()
         .map(|(dm, lc, vars, doc_hex)| {

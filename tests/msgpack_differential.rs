@@ -693,6 +693,32 @@ fn finding_38_msgpack_error_diagnostics() {
 }
 
 #[test]
+fn msgpack_negative_int_boundaries_match_c() {
+    let inputs: Vec<String> = [
+        "a=-31",
+        "a=-32",
+        "a=-127",
+        "a=-128",
+        "a=-129",
+        "a=-32767",
+        "a=-32768",
+        "a=-32769",
+        "a=-2147483647",
+        "a=-2147483648",
+        "a=-2147483649",
+        "a=-9223372036854775808",
+    ]
+    .iter()
+    .map(|s| hex(s.as_bytes()))
+    .collect();
+    let expected = run_c_oracle(&inputs);
+    for (input, c_line) in inputs.iter().zip(&expected) {
+        let r_line = run_rust_hex(input);
+        assert_eq!(&r_line, c_line, "input={input}: C={c_line} Rust={r_line}");
+    }
+}
+
+#[test]
 fn msgpack_deep_nesting_is_an_error_not_a_stack_overflow() {
     let mut deep = vec![0x91u8; 200_000];
     deep.push(0xc0);

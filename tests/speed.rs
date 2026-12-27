@@ -124,19 +124,23 @@ fn c_bench_ns(input: &[u8]) -> (u128, u128, u128) {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Expected line: parse_ns=<n> config_ns=<n> json_ns=<n> iterations=5 bytes=<n>
-    let mut parse_ns = 0u128;
-    let mut config_ns = 0u128;
-    let mut json_ns = 0u128;
+    let mut parse_ns = None;
+    let mut config_ns = None;
+    let mut json_ns = None;
     for token in stdout.split_ascii_whitespace() {
         if let Some(rest) = token.strip_prefix("parse_ns=") {
-            parse_ns = rest.parse().expect("invalid parse_ns");
+            parse_ns = Some(rest.parse().expect("invalid parse_ns"));
         } else if let Some(rest) = token.strip_prefix("config_ns=") {
-            config_ns = rest.parse().expect("invalid config_ns");
+            config_ns = Some(rest.parse().expect("invalid config_ns"));
         } else if let Some(rest) = token.strip_prefix("json_ns=") {
-            json_ns = rest.parse().expect("invalid json_ns");
+            json_ns = Some(rest.parse().expect("invalid json_ns"));
         }
     }
-    (parse_ns, config_ns, json_ns)
+    (
+        parse_ns.expect("missing parse_ns in C oracle bench output"),
+        config_ns.expect("missing config_ns in C oracle bench output"),
+        json_ns.expect("missing json_ns in C oracle bench output"),
+    )
 }
 
 #[test]
@@ -151,6 +155,27 @@ fn speed_rust_vs_c() {
         let rust_parse = rust_parse_ns(input.as_bytes());
         let (rust_config, rust_json) = rust_emit_ns(input.as_bytes());
         let (c_parse, c_config, c_json) = c_bench_ns(input.as_bytes());
+        if name != "large" {
+            let h = common::hex(input.as_bytes());
+            let c_line = common::run_c_oracle(std::slice::from_ref(&h))
+                .pop()
+                .expect("oracle line");
+            let r_line = common::run_rust_hex(&h);
+            assert_eq!(r_line, c_line, "speed input {name} differs from C oracle");
+        } else {
+            let mut parser = Parser::new(true, true);
+            let obj = parser.parse(input.as_bytes()).expect("large parses");
+            let cfg = libucl_rs::emitter::emit_config_bytes(&obj);
+            let json = libucl_rs::emitter::emit_json_bytes(&obj);
+            let c_line = common::run_c_oracle(&[common::hex(input.as_bytes())])
+                .pop()
+                .expect("oracle line");
+            let fields: Vec<&str> = c_line.split(' ').collect();
+            assert_eq!(fields.len(), 6);
+            assert_eq!(fields[0], "OK");
+            assert_eq!(common::hex(&cfg), fields[1], "large CONFIG differs from C");
+            assert_eq!(common::hex(&json), fields[2], "large JSON differs from C");
+        }
         println!(
             "  {:<8} {:>8}  {:>13} {:>13}  {:>15} {:>15}  {:>14} {:>14}",
             name, bytes, rust_parse, c_parse, rust_config, c_config, rust_json, c_json,

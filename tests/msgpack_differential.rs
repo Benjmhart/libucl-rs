@@ -397,6 +397,11 @@ fn msgpack_cross_decode_both_ways() {
             .parse(&input)
             .unwrap_or_else(|err| panic!("Rust UCL parse failed for {}: {err}", case.hex));
         let rust_msgpack_hex = hex(&emit_msgpack(&obj));
+        assert_eq!(
+            rust_msgpack_hex, c_msgpack_hex,
+            "emitted msgpack differs for {}: C={c_msgpack_hex} Rust={rust_msgpack_hex}",
+            case.hex
+        );
 
         let c_parse_c = run_c_oracle_msgpack(std::slice::from_ref(&c_msgpack_hex))
             .pop()
@@ -494,15 +499,19 @@ fn msgpack_direct_differential() {
 
 #[test]
 fn msgpack_decode_errors_are_results() {
-    for data in [
+    let inputs = [
         vec![0xc1],
         // Empty input is not here: C accepts it (finding 34).
         vec![0xca],
         vec![0x81, 0xa1, b'a'],
-        vec![0x81, 0xa1, b'a'],
-    ] {
-        let decoded: Result<libucl_rs::object::Object, String> = decode_msgpack(&data);
-        assert!(decoded.is_err(), "expected an error for {data:02x?}");
+        vec![0x81, 0xa1, b'a', 0x01, 0x00],
+    ];
+    let hexes: Vec<String> = inputs.iter().map(|d| hex(d)).collect();
+    let expected = run_c_oracle_msgpack(&hexes);
+    for (data, c_line) in inputs.iter().zip(&expected) {
+        let decoded = decode_msgpack(data);
+        let r_err = decoded.expect_err(&format!("expected an error for {data:02x?}"));
+        assert_eq!(&r_err, c_line, "error differs for {data:02x?}");
     }
     assert!(run_rust_roundtrip_hex(&hex(b"{")).is_err());
     let ok = decode_msgpack(&[0x81, 0xa1, b'a', 0x01]).expect("valid MessagePack must decode");
@@ -729,6 +738,11 @@ fn msgpack_deep_nesting_is_an_error_not_a_stack_overflow() {
     let mut ok = vec![0x91u8; 1000];
     ok.push(0xc0);
     let obj = libucl_rs::msgpack::parse_msgpack(&ok).expect("1000 levels parse");
+    let c_line = common::run_c_oracle_mp2(&[hex(&ok)])
+        .pop()
+        .expect("oracle !mp2 line");
+    let r_line = common::run_rust_mp2(&ok);
+    assert_eq!(r_line, c_line, "1000-level nested msgpack differs from C");
     assert!(!emit_msgpack(&obj).is_empty());
     assert!(libucl_rs::msgpack::decode_value(&ok).is_some());
 }

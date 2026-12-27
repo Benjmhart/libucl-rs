@@ -1967,7 +1967,7 @@ mod tests {
     fn parses_basic_object() {
         let mut p = Parser::new(true, true);
         let obj = p.parse(b"{ \"key1\": value; }").unwrap();
-        match &obj {
+        match obj {
             Object::Map(m) => {
                 assert_eq!(m.get("key1"), Some(&Object::String("value".into())));
             }
@@ -1987,7 +1987,7 @@ mod tests {
         let mut p = Parser::new(false, true);
         p.register_variable("ABI", "unknown");
         let obj = p.parse(b"key = \"$ABItest\";").unwrap();
-        match &obj {
+        match obj {
             Object::Map(m) => match m.get("key") {
                 Some(Object::String(s)) => assert_eq!(s, b"unknowntest"),
                 _ => panic!("expected string"),

@@ -300,94 +300,85 @@ pub fn run_rust_msgpack_hex(hex_input: &str) -> Result<String, String> {
 }
 
 /// Serialize a Rust `Object` in the exact canonical tree format used by the
-/// C oracle's `print_tree`, including IEEE-754 float bits. Iterative so deep
-/// trees never overflow the call stack.
+/// C oracle's `print_tree`, including IEEE-754 float bits.
 #[allow(dead_code)]
-pub fn rust_tree(root: &libucl_rs::object::Object) -> String {
-    use libucl_rs::object::Object;
-    enum Work<'a> {
-        Node(&'a Object),
-        Lit(&'static str),
-        KeyPrefix(Vec<u8>, bool),
-    }
+pub fn rust_tree(obj: &libucl_rs::object::Object) -> String {
     let mut out = String::new();
-    let mut stack = vec![Work::Node(root)];
-    while let Some(item) = stack.pop() {
-        match item {
-            Work::Lit(s) => out.push_str(s),
-            Work::KeyPrefix(k, esc) => {
-                out.push_str(&hex(&k));
-                out.push(if esc { '!' } else { '=' });
+    write_rust_tree(obj, &mut out);
+    out
+}
+
+fn write_rust_tree(obj: &libucl_rs::object::Object, out: &mut String) {
+    use libucl_rs::object::Object;
+    match obj {
+        Object::Null => out.push('N'),
+        Object::Boolean(b) => out.push_str(if *b { "B1" } else { "B0" }),
+        Object::Integer(i) => out.push_str(&format!("I{i}")),
+        Object::Float(f) => out.push_str(&format!("F{:016x}", f.inner().to_bits())),
+        Object::String(s) => {
+            out.push_str("S:");
+            out.push_str(&hex(s));
+        }
+        Object::SquotedString(s) => {
+            out.push_str("Q:");
+            out.push_str(&hex(s));
+        }
+        Object::MultilineString(s) => {
+            out.push_str("M:");
+            out.push_str(&hex(s));
+        }
+        Object::Binary(s) => {
+            out.push_str("Y:");
+            out.push_str(&hex(s));
+        }
+        Object::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_rust_tree(item, out);
             }
-            Work::Node(obj) => match obj {
-                Object::Null => out.push('N'),
-                Object::Boolean(b) => out.push_str(if *b { "B1" } else { "B0" }),
-                Object::Integer(i) => out.push_str(&format!("I{i}")),
-                Object::Float(f) => out.push_str(&format!("F{:016x}", f.inner().to_bits())),
-                Object::String(s) => {
-                    out.push_str("S:");
-                    out.push_str(&hex(s));
-                }
-                Object::SquotedString(s) => {
-                    out.push_str("Q:");
-                    out.push_str(&hex(s));
-                }
-                Object::MultilineString(s) => {
-                    out.push_str("M:");
-                    out.push_str(&hex(s));
-                }
-                Object::Binary(s) => {
-                    out.push_str("Y:");
-                    out.push_str(&hex(s));
-                }
-                Object::Array(items) => {
-                    out.push('[');
-                    stack.push(Work::Lit("]"));
-                    for (i, item) in items.iter().enumerate().rev() {
-                        stack.push(Work::Node(item));
-                        if i > 0 {
-                            stack.push(Work::Lit(","));
-                        }
+            out.push(']');
+        }
+        Object::Map(map) => {
+            // Group entries by key in first-appearance order so multi-value
+            // chains match C's `ucl_object_iterate` + `LL_FOREACH`.
+            let mut groups: Vec<Vec<(usize, &[u8], &Object)>> = Vec::new();
+            let mut index: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::new();
+            let caseless = map.is_caseless();
+            for (i, (k, v)) in map.entries().iter().enumerate() {
+                let norm = if caseless {
+                    k.to_ascii_lowercase()
+                } else {
+                    k.clone()
+                };
+                match index.get(&norm) {
+                    Some(&slot) => groups[slot].push((i, k.as_slice(), v)),
+                    None => {
+                        index.insert(norm, groups.len());
+                        groups.push(vec![(i, k.as_slice(), v)]);
                     }
                 }
-                Object::Map(map) => {
-                    let mut groups: Vec<Vec<(usize, &[u8], &Object)>> = Vec::new();
-                    let mut index: std::collections::HashMap<Vec<u8>, usize> =
-                        std::collections::HashMap::new();
-                    let caseless = map.is_caseless();
-                    for (i, (k, v)) in map.entries().iter().enumerate() {
-                        let norm = if caseless {
-                            k.to_ascii_lowercase()
-                        } else {
-                            k.clone()
-                        };
-                        match index.get(&norm) {
-                            Some(&slot) => groups[slot].push((i, k.as_slice(), v)),
-                            None => {
-                                index.insert(norm, groups.len());
-                                groups.push(vec![(i, k.as_slice(), v)]);
-                            }
-                        }
-                    }
-                    out.push('{');
-                    stack.push(Work::Lit("}"));
-                    for (gi, chain) in groups.into_iter().enumerate().rev() {
-                        for (ei, (idx, k, v)) in chain.into_iter().enumerate().rev() {
-                            stack.push(Work::Node(v));
-                            stack.push(Work::KeyPrefix(k.to_vec(), map.key_escaped(idx)));
-                            if ei > 0 {
-                                stack.push(Work::Lit(";"));
-                            }
-                        }
-                        if gi > 0 {
-                            stack.push(Work::Lit(","));
-                        }
-                    }
+            }
+            out.push('{');
+            for (gi, chain) in groups.iter().enumerate() {
+                if gi > 0 {
+                    out.push(',');
                 }
-            },
+                for (ei, (idx, k, v)) in chain.iter().enumerate() {
+                    if ei > 0 {
+                        out.push(';');
+                    }
+                    out.push_str(&hex(k));
+                    out.push(if map.key_escaped(*idx) { '!' } else { '=' });
+                    write_rust_tree(v, out);
+                }
+            }
+            out.push('}');
         }
     }
-    out
 }
 
 /// Format an `Object` plus tree and parser line/column as an oracle `!f`/`!mp2` line.

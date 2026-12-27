@@ -424,39 +424,11 @@ impl Object {
             _ => None,
         }
     }
-    /// Convert an `Object` into a `UclError` when a value has the wrong type.
+    /// The boolean value, if this is a boolean.
     pub fn as_boolean(&self) -> Option<bool> {
         match self {
             Object::Boolean(b) => Some(*b),
             _ => None,
-        }
-    }
-}
-
-impl Drop for Object {
-    fn drop(&mut self) {
-        // Drop nested containers iteratively so deep trees never overflow
-        // the call stack, even in unoptimized debug builds.
-        let mut stack = Vec::new();
-        match self {
-            Object::Array(items) => stack.append(items),
-            Object::Map(map) => {
-                for (_, val) in map.entries.drain(..) {
-                    stack.push(val);
-                }
-            }
-            _ => return,
-        }
-        while let Some(mut node) = stack.pop() {
-            match &mut node {
-                Object::Array(items) => stack.append(items),
-                Object::Map(map) => {
-                    for (_, val) in map.entries.drain(..) {
-                        stack.push(val);
-                    }
-                }
-                _ => {}
-            }
         }
     }
 }

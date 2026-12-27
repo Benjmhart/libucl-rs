@@ -392,6 +392,7 @@ fn msgpack_cross_decode_both_ways() {
 
         let input = unhex(hex_input);
         let mut parser = Parser::new(true, true);
+        parser.register_variable("ABI", "unknown");
         let obj = parser
             .parse(&input)
             .unwrap_or_else(|err| panic!("Rust UCL parse failed for {}: {err}", case.hex));

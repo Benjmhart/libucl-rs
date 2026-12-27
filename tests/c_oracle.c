@@ -15,7 +15,9 @@
 
 #include "ucl.h"
 #include "ucl_internal.h"
+#include "ucl_chartable.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,7 +62,100 @@ static void hex_str(const char *s) {
     hex_out((const unsigned char *)s, strlen(s));
 }
 
-static void print_parser_result(struct ucl_parser *parser) {
+static void print_emit_all(const ucl_object_t *obj) {
+    static const enum ucl_emitter types[] = {
+        UCL_EMIT_CONFIG, UCL_EMIT_JSON, UCL_EMIT_JSON_COMPACT,
+        UCL_EMIT_YAML, UCL_EMIT_MSGPACK,
+    };
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+        size_t elen = 0;
+        unsigned char *out = ucl_object_emit_len(obj, types[t], &elen);
+        putchar(' ');
+        if (out != NULL) {
+            hex_out(out, elen);
+            free(out);
+        } else {
+            putchar('-');
+        }
+    }
+}
+
+static void print_tree(const ucl_object_t *obj) {
+    if (obj == NULL) {
+        fputs("N", stdout);
+        return;
+    }
+    switch (obj->type) {
+    case UCL_NULL:
+        fputs("N", stdout);
+        break;
+    case UCL_BOOLEAN:
+        fputs(obj->value.iv ? "B1" : "B0", stdout);
+        break;
+    case UCL_INT:
+        printf("I%lld", (long long)obj->value.iv);
+        break;
+    case UCL_FLOAT:
+    case UCL_TIME: {
+        uint64_t bits = 0;
+        memcpy(&bits, &obj->value.dv, sizeof(bits));
+        printf("F%016llx", (unsigned long long)bits);
+        break;
+    }
+    case UCL_STRING: {
+        char kind = 'S';
+        if (obj->flags & UCL_OBJECT_BINARY) {
+            kind = 'Y';
+        } else if (obj->flags & UCL_OBJECT_MULTILINE) {
+            kind = 'M';
+        } else if (obj->flags & UCL_OBJECT_SQUOTED) {
+            kind = 'Q';
+        }
+        putchar(kind);
+        putchar(':');
+        hex_out((const unsigned char *)obj->value.sv, obj->len);
+        break;
+    }
+    case UCL_ARRAY: {
+        ucl_object_iter_t it = NULL;
+        const ucl_object_t *cur;
+        bool first = true;
+        putchar('[');
+        while ((cur = ucl_object_iterate(obj, &it, true)) != NULL) {
+            if (!first) putchar(',');
+            first = false;
+            print_tree(cur);
+        }
+        putchar(']');
+        break;
+    }
+    case UCL_OBJECT: {
+        ucl_object_iter_t it = NULL;
+        const ucl_object_t *cur, *elt;
+        bool first_key = true;
+        putchar('{');
+        while ((cur = ucl_object_iterate(obj, &it, true)) != NULL) {
+            if (!first_key) putchar(',');
+            first_key = false;
+            bool first_elt = true;
+            LL_FOREACH(cur, elt) {
+                if (!first_elt) putchar(';');
+                first_elt = false;
+                hex_out((const unsigned char *)elt->key, elt->keylen);
+                putchar((elt->flags & UCL_OBJECT_NEED_KEY_ESCAPE) ? '!' : '=');
+                print_tree(elt);
+            }
+        }
+        putchar('}');
+        break;
+    }
+    default:
+        printf("U%d", (int)obj->type);
+        break;
+    }
+}
+
+static void print_parser_result_ex(struct ucl_parser *parser, bool with_tree) {
     const char *err = ucl_parser_get_error(parser);
     if (err != NULL) {
         int code = ucl_parser_get_error_code(parser);
@@ -71,35 +166,324 @@ static void print_parser_result(struct ucl_parser *parser) {
         printf(" %u %u\n", line_num, col);
     } else {
         ucl_object_t *obj = ucl_parser_get_object(parser);
-        static const enum ucl_emitter types[] = {
-            UCL_EMIT_CONFIG, UCL_EMIT_JSON, UCL_EMIT_JSON_COMPACT,
-            UCL_EMIT_YAML, UCL_EMIT_MSGPACK,
-        };
         printf("OK");
-        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
-            size_t elen = 0;
-            unsigned char *out = ucl_object_emit_len(obj, types[t], &elen);
+        print_emit_all(obj);
+        if (with_tree) {
             putchar(' ');
-            if (out != NULL) {
-                hex_out(out, elen);
-                free(out);
-            } else {
-                putchar('-');
-            }
+            print_tree(obj);
+            printf(" %u %u", ucl_parser_get_linenum(parser), ucl_parser_get_column(parser));
         }
         putchar('\n');
         ucl_object_unref(obj);
     }
 }
 
-static void handle_line(const char *line, int flags) {
-    /* Protocol extensions used by the msgpack differential tests:
-     *   !mp <hex>  parse MessagePack input instead of UCL
-     *   !rt <hex>  parse UCL, emit MessagePack, then re-parse that MessagePack
+static void print_parser_result(struct ucl_parser *parser) {
+    print_parser_result_ex(parser, false);
+}
+
+static char *split_tok(char **cursor) {
+    if (*cursor == NULL || **cursor == '\0') return NULL;
+    char *start = *cursor;
+    char *sp = strchr(start, ' ');
+    if (sp != NULL) {
+        *sp = '\0';
+        *cursor = sp + 1;
+    } else {
+        *cursor = NULL;
+    }
+    return start;
+}
+
+static void register_vars_spec(struct ucl_parser *parser, char *vars_spec) {
+    if (vars_spec == NULL || strcmp(vars_spec, "-") == 0 || *vars_spec == '\0') {
+        return;
+    }
+    char *p = vars_spec;
+    while (p != NULL && *p != '\0') {
+        char *entry = p;
+        char *comma = strchr(p, ',');
+        if (comma != NULL) {
+            *comma = '\0';
+            p = comma + 1;
+        } else {
+            p = NULL;
+        }
+        char *eq = strchr(entry, '=');
+        if (eq == NULL) continue;
+        *eq = '\0';
+        size_t klen = 0, vlen = 0;
+        unsigned char *k = decode(entry, &klen);
+        unsigned char *v = decode(eq + 1, &vlen);
+        if (k != NULL && v != NULL) {
+            ucl_parser_register_variable(parser, (const char *)k, (const char *)v);
+        }
+        free(k);
+        free(v);
+    }
+}
+
+static ucl_object_t *build_generate_object(void) {
+    ucl_object_t *obj = ucl_object_typed_new(UCL_OBJECT);
+    ucl_object_t *cur, *ar, *ar1;
+
+    cur = ucl_object_fromstring_common("value1", 0, UCL_STRING_TRIM);
+    ucl_object_insert_key(obj, cur, "key0", 0, false);
+    cur = ucl_object_fromdouble(0.1);
+    ucl_object_replace_key(obj, cur, "key0", 0, false);
+
+    cur = ucl_object_fromstring_common("  test string    ", 0, UCL_STRING_TRIM);
+    ucl_object_insert_key(obj, cur, "key1", 0, false);
+    cur = ucl_object_fromstring_common("  test \nstring\n\r\n\b\t\f\\\"    ", 0,
+            UCL_STRING_TRIM | UCL_STRING_ESCAPE);
+    ucl_object_insert_key(obj, cur, "key2", 0, false);
+    cur = ucl_object_fromstring_common("  test string    \n", 0, 0);
+    ucl_object_insert_key(obj, cur, "key3", 0, false);
+
+    ar = ucl_object_typed_new(UCL_ARRAY);
+    ucl_array_append(ar, ucl_object_fromint(10));
+    ucl_array_append(ar, ucl_object_fromdouble(10.1));
+    ucl_array_prepend(ar, ucl_object_fromdouble(9.999));
+
+    ar1 = ucl_object_copy(ar);
+    ucl_array_prepend(ar1, ucl_object_fromstring("abc"));
+    ucl_array_prepend(ar1, ucl_object_fromstring("cde"));
+    ucl_array_prepend(ar1, ucl_object_fromstring("\xd0\xb0\xd0\xb1\xd0\xb2"));
+    ucl_array_prepend(ar1, ucl_object_fromstring("\xd0\x95\xd0\xb1\xd0\xb2"));
+    ucl_array_prepend(ar1, ucl_object_fromstring("\xf0\x9f\x98\x8e"));
+    ucl_object_array_sort(ar1, ucl_object_compare_qsort);
+
+    ucl_object_insert_key(obj, ar, "key4", 0, false);
+    ucl_object_insert_key(obj, ucl_object_frombool(true), "key4", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("      ", 0, UCL_STRING_TRIM), "key5", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("", 0, UCL_STRING_ESCAPE), "key6", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("   \n", 0, UCL_STRING_ESCAPE), "key7", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("1mb", 0, UCL_STRING_ESCAPE | UCL_STRING_PARSE), "key8", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("3.14", 0, UCL_STRING_PARSE), "key9", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("true", 0, UCL_STRING_PARSE), "key10", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("  off  ", 0, UCL_STRING_PARSE | UCL_STRING_TRIM), "key11", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("gslin@gslin.org", 0, UCL_STRING_PARSE_INT), "key12", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("#test", 0, UCL_STRING_PARSE_INT), "key13", 0, false);
+    ucl_object_insert_key(obj, ucl_object_frombool(true), "k=3", 0, false);
+    ucl_object_insert_key(obj, ar1, "key14", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring("test userdata emit"), "key15", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromlstring("test", 3), "key16", 0, false);
+
+    ucl_object_t *ar2 = ucl_object_new_full(UCL_ARRAY, 3);
+    ucl_array_append(ar2, ucl_object_fromstring("test"));
+    ucl_array_merge(ar2, ar1, false);
+    ucl_object_insert_key(obj, ar2, "key17", 0, true);
+    return obj;
+}
+
+static void handle_streamline(void) {
+    static const enum ucl_emitter types[] = {
+        UCL_EMIT_CONFIG, UCL_EMIT_JSON, UCL_EMIT_JSON_COMPACT, UCL_EMIT_YAML,
+    };
+    ucl_object_t *obj = ucl_object_typed_new(UCL_OBJECT);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("  test string    ", 0, UCL_STRING_TRIM), "key1", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("  test \nstring\n    ", 0, UCL_STRING_TRIM | UCL_STRING_ESCAPE), "key2", 0, false);
+    ucl_object_insert_key(obj, ucl_object_fromstring_common("  test string    \n", 0, 0), "key3", 0, false);
+
+    printf("OK");
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
+        unsigned char *emitted = NULL;
+        struct ucl_emitter_functions *f = ucl_object_emit_memory_funcs((void **)&emitted);
+        struct ucl_emitter_context *ctx = ucl_object_emit_streamline_new(obj, types[t], f);
+        ucl_object_t *ar = ucl_object_typed_new(UCL_ARRAY);
+        ar->key = "key4";
+        ar->keylen = 4;
+        ucl_object_emit_streamline_start_container(ctx, ar);
+        ucl_object_emit_streamline_add_object(ctx, ucl_object_fromint(10));
+        ucl_object_emit_streamline_add_object(ctx, ucl_object_fromdouble(10.1));
+        ucl_object_emit_streamline_add_object(ctx, ucl_object_fromdouble(9.999));
+        ucl_object_emit_streamline_end_container(ctx);
+        ucl_object_emit_streamline_finish(ctx);
+        ucl_object_unref(ar);
+        ucl_object_emit_funcs_free(f);
+        putchar(' ');
+        if (emitted != NULL) {
+            hex_out(emitted, strlen((const char *)emitted));
+            free(emitted);
+        } else {
+            putchar('-');
+        }
+    }
+    /* Also emit msgpack for the combined object */
+    ucl_object_t *ar = ucl_object_typed_new(UCL_ARRAY);
+    ucl_array_append(ar, ucl_object_fromint(10));
+    ucl_array_append(ar, ucl_object_fromdouble(10.1));
+    ucl_array_append(ar, ucl_object_fromdouble(9.999));
+    ucl_object_insert_key(obj, ar, "key4", 0, false);
+    size_t elen = 0;
+    unsigned char *mp = ucl_object_emit_len(obj, UCL_EMIT_MSGPACK, &elen);
+    putchar(' ');
+    if (mp != NULL) {
+        hex_out(mp, elen);
+        free(mp);
+    } else {
+        putchar('-');
+    }
+    putchar('\n');
+    ucl_object_unref(obj);
+}
+
+static void handle_line(char *line, int flags) {
+    /* Protocol extensions:
+     *   !mp <hex>                         parse MessagePack input instead of UCL
+     *   !mp2 <hex>                        parse MessagePack and include tree + line/col
+     *   !rt <hex>                         parse UCL, emit MessagePack, then re-parse that MessagePack
+     *   !f <dm:0|1><lc:0|1> <vars> <hex>  parse UCL with explicit flags/vars, emit + tree + line/col
+     *   !lookup <lc:0|1> <doc> <path>     parse UCL and call ucl_object_lookup_path
+     *   !fromstr <t:0|1><e:0|1> <hex>     call ucl_object_fromstring_common
+     *   !emit_float <u64_hex>             emit {k = double_from_bits} in all 5 formats
+     *   !chartable                        dump ucl_chartable[256]
+     *   !gen                              emit test_generate.c object in all 5 formats
+     *   !streamline                       emit test_streamline.c object in all 5 formats
      * Plain hex lines keep the original UCL protocol. */
+    if (strcmp(line, "!chartable") == 0) {
+        for (int i = 0; i < 256; ++i) {
+            if (i > 0) putchar(' ');
+            printf("%04x", (unsigned int)ucl_chartable[i]);
+        }
+        putchar('\n');
+        return;
+    }
+    if (strcmp(line, "!gen") == 0) {
+        ucl_object_t *obj = build_generate_object();
+        printf("OK");
+        print_emit_all(obj);
+        putchar('\n');
+        ucl_object_unref(obj);
+        return;
+    }
+    if (strcmp(line, "!streamline") == 0) {
+        handle_streamline();
+        return;
+    }
+    if (strncmp(line, "!emit_float ", 12) == 0) {
+        uint64_t bits = strtoull(line + 12, NULL, 16);
+        double val = 0.0;
+        memcpy(&val, &bits, sizeof(val));
+        ucl_object_t *obj = ucl_object_typed_new(UCL_OBJECT);
+        ucl_object_insert_key(obj, ucl_object_fromdouble(val), "k", 1, false);
+        printf("OK");
+        print_emit_all(obj);
+        putchar('\n');
+        ucl_object_unref(obj);
+        return;
+    }
+    if (strncmp(line, "!fromstr ", 9) == 0) {
+        char *cursor = line + 9;
+        char *flag_tok = split_tok(&cursor);
+        char *data_tok = split_tok(&cursor);
+        if (!flag_tok || !data_tok || strlen(flag_tok) != 2) {
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        enum ucl_string_flags sflags = 0;
+        if (flag_tok[0] == '1') sflags |= UCL_STRING_TRIM;
+        if (flag_tok[1] == '1') sflags |= UCL_STRING_ESCAPE;
+        size_t len = 0;
+        unsigned char *data = decode(data_tok, &len);
+        if (!data) {
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        ucl_object_t *s = ucl_object_fromstring_common((const char *)data, len, sflags);
+        ucl_object_t *obj = ucl_object_typed_new(UCL_OBJECT);
+        ucl_object_insert_key(obj, ucl_object_ref(s), "k", 1, false);
+        size_t clen = 0, jlen = 0;
+        unsigned char *cfg = ucl_object_emit_len(obj, UCL_EMIT_CONFIG, &clen);
+        unsigned char *jsn = ucl_object_emit_len(obj, UCL_EMIT_JSON, &jlen);
+        printf("OK ");
+        hex_out((const unsigned char *)s->value.sv, s->len);
+        putchar(' ');
+        if (cfg) { hex_out(cfg, clen); free(cfg); } else { putchar('-'); }
+        putchar(' ');
+        if (jsn) { hex_out(jsn, jlen); free(jsn); } else { putchar('-'); }
+        putchar('\n');
+        ucl_object_unref(s);
+        ucl_object_unref(obj);
+        free(data);
+        return;
+    }
+    if (strncmp(line, "!lookup ", 8) == 0) {
+        char *cursor = line + 8;
+        char *lc_tok = split_tok(&cursor);
+        char *doc_tok = split_tok(&cursor);
+        char *path_tok = split_tok(&cursor);
+        if (!lc_tok || !doc_tok || !path_tok) {
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        size_t dlen = 0, plen = 0;
+        unsigned char *doc = decode(doc_tok, &dlen);
+        unsigned char *path = decode(path_tok, &plen);
+        if (!doc || !path) {
+            free(doc);
+            free(path);
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        int pflags = UCL_PARSER_DISABLE_MACRO;
+        if (lc_tok[0] == '1') pflags |= UCL_PARSER_KEY_LOWERCASE;
+        struct ucl_parser *parser = ucl_parser_new(pflags);
+        ucl_parser_add_chunk_full(parser, doc, dlen, 0, UCL_DUPLICATE_APPEND, UCL_PARSE_UCL);
+        if (ucl_parser_get_error(parser) != NULL) {
+            printf("PARSE_ERR\n");
+        } else {
+            ucl_object_t *obj = ucl_parser_get_object(parser);
+            const ucl_object_t *found = ucl_object_lookup_path(obj, (const char *)path);
+            if (found == NULL) {
+                printf("NONE\n");
+            } else {
+                printf("FOUND ");
+                print_tree(found);
+                putchar('\n');
+            }
+            ucl_object_unref(obj);
+        }
+        ucl_parser_free(parser);
+        free(doc);
+        free(path);
+        return;
+    }
+    if (strncmp(line, "!f ", 3) == 0) {
+        char *cursor = line + 3;
+        char *flag_tok = split_tok(&cursor);
+        char *vars_tok = split_tok(&cursor);
+        char *doc_tok = split_tok(&cursor);
+        if (!flag_tok || !vars_tok || !doc_tok || strlen(flag_tok) != 2) {
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        int pflags = 0;
+        if (flag_tok[0] == '1') pflags |= UCL_PARSER_DISABLE_MACRO;
+        if (flag_tok[1] == '1') pflags |= UCL_PARSER_KEY_LOWERCASE;
+        size_t len = 0;
+        unsigned char *data = decode(doc_tok, &len);
+        if (!data) {
+            printf("ERR 9 25 1 1\n");
+            return;
+        }
+        struct ucl_parser *parser = ucl_parser_new(pflags);
+        register_vars_spec(parser, vars_tok);
+        ucl_parser_add_chunk_full(parser, data, len, 0, UCL_DUPLICATE_APPEND, UCL_PARSE_UCL);
+        print_parser_result_ex(parser, true);
+        ucl_parser_free(parser);
+        free(data);
+        return;
+    }
+
     const char *mode = "ucl";
     const char *text = line;
-    if (strncmp(line, "!mp ", 4) == 0) {
+    bool with_tree = false;
+    if (strncmp(line, "!mp2 ", 5) == 0) {
+        mode = "mp";
+        with_tree = true;
+        text = line + 5;
+    } else if (strncmp(line, "!mp ", 4) == 0) {
         mode = "mp";
         text = line + 4;
     } else if (strncmp(line, "!rt ", 4) == 0) {
@@ -117,7 +501,7 @@ static void handle_line(const char *line, int flags) {
     if (strcmp(mode, "mp") == 0) {
         struct ucl_parser *parser = ucl_parser_new(0);
         ucl_parser_add_chunk_full(parser, data, len, 0, UCL_DUPLICATE_APPEND, UCL_PARSE_MSGPACK);
-        print_parser_result(parser);
+        print_parser_result_ex(parser, with_tree);
         ucl_parser_free(parser);
         free(data);
         return;

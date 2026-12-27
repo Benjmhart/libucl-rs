@@ -486,3 +486,174 @@ fn finding_26_hex_suffix() {
 fn finding_27_unquoted_bracket() {
     assert_finding(27);
 }
+
+fn collect_files_with_ext(dir: &std::path::Path, ext: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            let name = path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            out.push((name, file_hex(&path)));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[test]
+fn differential_upstream_inc_conf_and_schema() {
+    let tests_dir = manifest_dir().join("upstream").join("tests");
+    let mut files = Vec::new();
+    for (name, h) in collect_files_with_ext(&tests_dir.join("basic"), "inc") {
+        files.push((format!("basic/{name}"), h));
+    }
+    for (name, h) in collect_files_with_ext(&tests_dir.join("basic").join("include_dir"), "conf") {
+        files.push((format!("basic/include_dir/{name}"), h));
+    }
+    for (name, h) in collect_files_with_ext(&tests_dir.join("schema"), "json") {
+        files.push((format!("schema/{name}"), h));
+    }
+    assert!(
+        files.len() >= 40,
+        "expected >= 40 .inc/.conf/.json files, got {}",
+        files.len()
+    );
+
+    for lowercase_keys in [true, false] {
+        let specs: Vec<common::FlagSpec<'_>> = files
+            .iter()
+            .map(|(_, h)| (true, lowercase_keys, vec![], h.clone()))
+            .collect();
+        let expected = common::run_c_oracle_flags(&specs);
+        let mut diffs = Vec::new();
+        for ((name, h), c_line) in files.iter().zip(&expected) {
+            let bytes = common::unhex(h);
+            let r_line = common::run_rust_flags(true, lowercase_keys, &[], &bytes);
+            if r_line != *c_line {
+                diffs.push(format!(
+                    "{name} (lc={lowercase_keys})\nC={c_line}\nRust={r_line}"
+                ));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "divergences in upstream .inc/.conf/.json (lc={lowercase_keys}):\n{}",
+            diffs.join("\n---\n")
+        );
+    }
+}
+
+#[test]
+fn differential_variable_expansion_and_flags() {
+    let vars: Vec<(&str, &str)> = vec![
+        ("A", "alpha"),
+        ("AB", "alphabeta"),
+        ("ABI", "unknown"),
+        ("EMPTY", ""),
+        ("DOLLAR", "$A"),
+        ("VAR_1", "one"),
+    ];
+    let docs: &[&[u8]] = &[
+        b"k = \"$ABI\";",
+        b"k = \"${ABI}\";",
+        b"k = \"$$ABI\";",
+        b"k = \"$A $AB $ABI\";",
+        b"k = \"${A}${AB}${ABI}\";",
+        b"k = \"$ABItest\";",
+        b"k = \"${ABItest}\";",
+        b"k = \"$MISSING\";",
+        b"k = \"${MISSING}\";",
+        b"k = \"$EMPTY\";",
+        b"k = \"${EMPTY}\";",
+        b"k = \"$DOLLAR\";",
+        b"k = \"${DOLLAR}\";",
+        b"k = \"${\";",
+        b"k = \"$\";",
+        b"k = '$ABI';",
+        b"k = '${ABI}';",
+        b"k = $ABI;",
+        b"k = ${ABI};",
+        b"k = <<EOD\nhello $ABI ${VAR_1} $$A\nEOD\n",
+        b"\"$ABI\" = \"$VAR_1\";",
+        b"Key = 1; key = 2; KEY = 3;",
+        b"\"\\u0041\" = 1; a = 2;",
+    ];
+    let mut specs = Vec::new();
+    let mut meta = Vec::new();
+    for dm in [false, true] {
+        for lc in [true, false] {
+            for doc in docs {
+                specs.push((dm, lc, vars.clone(), hex(doc)));
+                meta.push((dm, lc, *doc));
+            }
+        }
+    }
+    let expected = common::run_c_oracle_flags(&specs);
+    let mut diffs = Vec::new();
+    for ((dm, lc, doc), c_line) in meta.iter().zip(&expected) {
+        let r_line = common::run_rust_flags(*dm, *lc, &vars, doc);
+        if r_line != *c_line {
+            diffs.push(format!(
+                "dm={dm} lc={lc} input={}\nC={c_line}\nRust={r_line}",
+                hex(doc)
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "variable/flag divergences:\n{}",
+        diffs.join("\n---\n")
+    );
+}
+
+#[test]
+fn differential_from_string_common() {
+    let inputs: &[&[u8]] = &[
+        b"",
+        b"   ",
+        b"  hello  ",
+        b"\t\n\r\x0b\x0c abc \t\n\r",
+        b"a\nb\rc\x08d\te\x0cf\\\"g",
+        b"  \x0b  \n  ",
+        b"plain",
+    ];
+    let mut cases = Vec::new();
+    let mut meta = Vec::new();
+    for trim in [false, true] {
+        for escape in [false, true] {
+            for input in inputs {
+                cases.push((trim, escape, hex(input)));
+                meta.push((trim, escape, *input));
+            }
+        }
+    }
+    let expected = common::run_c_oracle_fromstr(&cases);
+    let mut diffs = Vec::new();
+    for ((trim, escape, input), c_line) in meta.iter().zip(&expected) {
+        let obj = libucl_rs::object::Object::from_string_common(input, *trim, *escape);
+        let mut map = libucl_rs::object::Map::new();
+        map.insert("k", obj.clone());
+        let root = libucl_rs::object::Object::Map(map);
+        let r_line = format!(
+            "OK {} {} {}",
+            hex(obj.as_bytes().expect("string")),
+            hex(&libucl_rs::emitter::emit_config_bytes(&root)),
+            hex(&libucl_rs::emitter::emit_json_bytes(&root))
+        );
+        if r_line != *c_line {
+            diffs.push(format!(
+                "trim={trim} escape={escape} input={}\nC={c_line}\nRust={r_line}",
+                hex(input)
+            ));
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "from_string_common divergences:\n{}",
+        diffs.join("\n---\n")
+    );
+}

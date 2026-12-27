@@ -403,9 +403,7 @@ fn test_generate_matches_live_c_oracle_all_emitters() {
         .pop()
         .expect("oracle returned !gen line");
     let r_line = common::rust_ok_line(&generate_object());
-    // C's `ucl_object_insert_key` increments `obj->len` only for distinct keys
-    // (19 = 0x13), while `ucl_parser_process_object_element` increments it for
-    // every entry including duplicate key4 (20 = 0x14).
+    // Header count differs by construction path; built here the way the parser builds it.
     let c_fields: Vec<&str> = c_line.split(' ').collect();
     let r_fields: Vec<&str> = r_line.split(' ').collect();
     assert_eq!(c_fields.len(), 6);

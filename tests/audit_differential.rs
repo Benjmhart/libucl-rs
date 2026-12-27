@@ -626,18 +626,226 @@ fn gen_mp_doc(rng: &mut Rng) -> Vec<u8> {
     out
 }
 
-/// Filter MessagePack marker range handled separately.
-fn is_mp_ext_marker(b: u8) -> bool {
-    matches!(b, 0xc7..=0xc9 | 0xd4..=0xd8)
+// Inputs outside the domain the C oracle handles deterministically are counted and bounded below, not compared.
+fn is_truncated_mp_ext(data: &[u8]) -> bool {
+    if data.is_empty() || !matches!(data[0], 0x80..=0x9f | 0xdc..=0xdf) {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Expect {
+        Container,
+        MapKey,
+        Value,
+    }
+
+    fn read_be(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
+    }
+
+    fn finish_item(stack: &mut Vec<(bool, u64)>, expect: &mut Expect) -> bool {
+        let Some(top) = stack.last_mut() else {
+            return false;
+        };
+        if top.1 == 0 {
+            return false;
+        }
+        top.1 -= 1;
+        while stack.last().is_some_and(|f| f.1 == 0) {
+            stack.pop();
+        }
+        let Some(parent) = stack.last() else {
+            return false;
+        };
+        *expect = if parent.0 {
+            Expect::MapKey
+        } else {
+            Expect::Value
+        };
+        true
+    }
+
+    let mut stack: Vec<(bool, u64)> = Vec::new();
+    let mut expect = Expect::Container;
+    let mut p = 0usize;
+
+    while p < data.len() {
+        let b = data[p];
+        p += 1;
+        let remain = data.len() - p;
+
+        match b {
+            0xc1 => return false,
+            0x80..=0x8f | 0xde | 0xdf | 0x90..=0x9f | 0xdc | 0xdd => {
+                if expect == Expect::MapKey {
+                    return false;
+                }
+                let is_map = matches!(b, 0x80..=0x8f | 0xde | 0xdf);
+                let n = match b {
+                    0x80..=0x9f => u64::from(b & 0x0f),
+                    0xde | 0xdc => {
+                        if remain < 2 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 2]);
+                        p += 2;
+                        v
+                    }
+                    0xdf | 0xdd => {
+                        if remain < 4 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 4]);
+                        p += 4;
+                        v
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(parent) = stack.last_mut() {
+                    if parent.1 == 0 {
+                        return false;
+                    }
+                    parent.1 -= 1;
+                }
+                stack.push((is_map, n));
+                while stack.last().is_some_and(|f| f.1 == 0) {
+                    stack.pop();
+                }
+                let Some(top) = stack.last() else {
+                    return false;
+                };
+                expect = if top.0 { Expect::MapKey } else { Expect::Value };
+            }
+            0xa0..=0xbf | 0xd9 | 0xc4 | 0xda | 0xc5 | 0xdb | 0xc6 => {
+                let len = match b {
+                    0xa0..=0xbf => u64::from(b & 0x1f),
+                    0xd9 | 0xc4 => {
+                        if remain < 1 {
+                            return false;
+                        }
+                        let v = u64::from(data[p]);
+                        p += 1;
+                        v
+                    }
+                    0xda | 0xc5 => {
+                        if remain < 2 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 2]);
+                        p += 2;
+                        v
+                    }
+                    0xdb | 0xc6 => {
+                        if remain < 4 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 4]);
+                        p += 4;
+                        v
+                    }
+                    _ => unreachable!(),
+                };
+                if expect == Expect::MapKey {
+                    if len == 0 || len > (data.len() - p) as u64 {
+                        return false;
+                    }
+                    p += len as usize;
+                    expect = Expect::Value;
+                } else {
+                    if len > (data.len() - p) as u64 {
+                        return false;
+                    }
+                    p += len as usize;
+                    if !finish_item(&mut stack, &mut expect) {
+                        return false;
+                    }
+                }
+            }
+            0x00..=0x7f
+            | 0xe0..=0xff
+            | 0xc0
+            | 0xc2
+            | 0xc3
+            | 0xcc
+            | 0xd0
+            | 0xcd
+            | 0xd1
+            | 0xca
+            | 0xce
+            | 0xd2
+            | 0xcb
+            | 0xcf
+            | 0xd3 => {
+                if expect == Expect::MapKey {
+                    return false;
+                }
+                let payload = match b {
+                    0xcc | 0xd0 => 1usize,
+                    0xcd | 0xd1 => 2,
+                    0xca | 0xce | 0xd2 => 4,
+                    0xcb | 0xcf | 0xd3 => 8,
+                    _ => 0,
+                };
+                if payload > data.len() - p {
+                    return false;
+                }
+                p += payload;
+                if !finish_item(&mut stack, &mut expect) {
+                    return false;
+                }
+            }
+            0xd4..=0xd8 | 0xc7..=0xc9 => {
+                if expect == Expect::MapKey {
+                    return false;
+                }
+                let ext_len = match b {
+                    0xd4 => 1u64,
+                    0xd5 => 2,
+                    0xd6 => 4,
+                    0xd7 => 8,
+                    0xd8 => 16,
+                    0xc7 => {
+                        if remain < 1 {
+                            return false;
+                        }
+                        let v = u64::from(data[p]);
+                        p += 1;
+                        v
+                    }
+                    0xc8 => {
+                        if remain < 2 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 2]);
+                        p += 2;
+                        v
+                    }
+                    0xc9 => {
+                        if remain < 4 {
+                            return false;
+                        }
+                        let v = read_be(&data[p..p + 4]);
+                        p += 4;
+                        v
+                    }
+                    _ => unreachable!(),
+                };
+                let needed = ext_len.saturating_add(1);
+                if ((data.len() - p) as u64) < needed {
+                    return true;
+                }
+                p += needed as usize;
+                expect = if stack.last().is_some_and(|f| f.0) {
+                    Expect::MapKey
+                } else {
+                    Expect::Value
+                };
+            }
+        }
+    }
+    false
 }
 
-fn contains_mp_ext(data: &[u8]) -> bool {
-    data.iter().any(|&b| is_mp_ext_marker(b))
-}
-
-/// When `disable_macro` is false, exclude non-UTF-8 macro names and built-in
-/// file/include macros from the differential batch (macros are out of scope
-/// and `UclError.message` is UTF-8 `String`).
 fn is_out_of_scope_macro_input(doc: &[u8]) -> bool {
     if doc.contains(&b'.') {
         let lower = doc.to_ascii_lowercase();
@@ -652,8 +860,15 @@ fn is_out_of_scope_macro_input(doc: &[u8]) -> bool {
     false
 }
 
-#[test]
-fn audit_differential_ucl_fuzz() {
+#[derive(Default)]
+struct Counts {
+    compared: usize,
+    excluded_macro: usize,
+    excluded_mp_ext: usize,
+    excluded_single_mp: usize,
+}
+
+fn run_ucl_fuzz() -> Counts {
     let mut rng = Rng(SEED);
     let vars: Vec<(&str, &str)> = vec![
         ("A", "alpha"),
@@ -663,13 +878,13 @@ fn audit_differential_ucl_fuzz() {
         ("DOLLAR", "$A"),
         ("VAR_1", "1"),
     ];
-    let mut total = 0usize;
+    let mut counts = Counts::default();
     let mut processed = 0usize;
     while processed < UCL_CASES {
         let batch = (UCL_CASES - processed).min(CHUNK);
         let mut specs: Vec<FlagSpec<'_>> = Vec::with_capacity(batch);
         let mut meta: Vec<(bool, bool, Vec<u8>)> = Vec::with_capacity(batch);
-        while meta.len() < batch {
+        for _ in 0..batch {
             let doc = if rng.coin() {
                 gen_ucl_doc(&mut rng)
             } else {
@@ -683,83 +898,115 @@ fn audit_differential_ucl_fuzz() {
                 _ => (false, false),
             };
             if !dm && is_out_of_scope_macro_input(&doc) {
+                counts.excluded_macro += 1;
                 continue;
             }
             let v = if dm { vec![] } else { vars.clone() };
             specs.push((dm, lc, v, hex(&doc)));
             meta.push((dm, lc, doc));
         }
-        let expected = run_c_oracle_flags(&specs);
-        for ((dm, lc, doc), c_line) in meta.iter().zip(&expected) {
-            let v: &[(&str, &str)] = if *dm { &[] } else { &vars };
-            let start = Instant::now();
-            let r_line = run_rust_flags(*dm, *lc, v, doc);
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed <= PER_INPUT_LIMIT,
-                "UCL hang seed={SEED:#x} dm={dm} lc={lc} input={} elapsed={elapsed:?}",
-                hex(doc)
-            );
-            assert_eq!(
-                &r_line,
-                c_line,
-                "UCL divergence seed={SEED:#x} dm={dm} lc={lc} input={}\nC={c_line}\nRust={r_line}",
-                hex(doc)
-            );
-            total += 1;
+        if !specs.is_empty() {
+            let expected = run_c_oracle_flags(&specs);
+            for ((dm, lc, doc), c_line) in meta.iter().zip(&expected) {
+                let v: &[(&str, &str)] = if *dm { &[] } else { &vars };
+                let start = Instant::now();
+                let r_line = run_rust_flags(*dm, *lc, v, doc);
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed <= PER_INPUT_LIMIT,
+                    "UCL timeout seed={SEED:#x} dm={dm} lc={lc} input={} elapsed={elapsed:?}",
+                    hex(doc)
+                );
+                assert_eq!(
+                    &r_line,
+                    c_line,
+                    "UCL divergence seed={SEED:#x} dm={dm} lc={lc} input={}\nC={c_line}\nRust={r_line}",
+                    hex(doc)
+                );
+                counts.compared += 1;
+            }
         }
         processed += batch;
     }
-    println!("audit-ucl-cases={total} seed={SEED:#x}");
+    assert_eq!(
+        counts.compared + counts.excluded_macro,
+        UCL_CASES,
+        "UCL accounting mismatch seed={SEED:#x}"
+    );
+    assert!(
+        counts.excluded_macro * 50 < UCL_CASES,
+        "UCL macro exclusions {} >= 2% of {UCL_CASES} seed={SEED:#x}",
+        counts.excluded_macro
+    );
+    println!(
+        "audit-ucl-cases={}/{UCL_CASES} excluded_macro={} seed={SEED:#x}",
+        counts.compared, counts.excluded_macro
+    );
+    counts
 }
 
-#[test]
-fn audit_differential_msgpack_fuzz() {
+fn run_msgpack_fuzz() -> Counts {
     let mut rng = Rng(SEED ^ 0xdead_beef);
-    let mut total = 0usize;
+    let mut counts = Counts::default();
     let mut processed = 0usize;
     while processed < MSGPACK_CASES {
         let batch = (MSGPACK_CASES - processed).min(CHUNK);
         let mut inputs: Vec<Vec<u8>> = Vec::with_capacity(batch);
         let mut hexes: Vec<String> = Vec::with_capacity(batch);
-        while inputs.len() < batch {
+        for _ in 0..batch {
             let mp = if rng.coin() {
                 gen_mp_doc(&mut rng)
             } else {
                 let base = gen_mp_doc(&mut rng);
                 mutate_bytes(&mut rng, &base)
             };
-            if contains_mp_ext(&mp) {
+            if is_truncated_mp_ext(&mp) {
+                counts.excluded_mp_ext += 1;
                 continue;
             }
             hexes.push(hex(&mp));
             inputs.push(mp);
         }
-        let expected = run_c_oracle_mp2(&hexes);
-        for (mp, c_line) in inputs.iter().zip(&expected) {
-            let start = Instant::now();
-            let r_line = run_rust_mp2(mp);
-            let elapsed = start.elapsed();
-            assert!(
-                elapsed <= PER_INPUT_LIMIT,
-                "msgpack hang seed={SEED:#x} input={} elapsed={elapsed:?}",
-                hex(mp)
-            );
-            assert_eq!(
-                &r_line,
-                c_line,
-                "msgpack divergence seed={SEED:#x} input={}\nC={c_line}\nRust={r_line}",
-                hex(mp)
-            );
-            total += 1;
+        if !hexes.is_empty() {
+            let expected = run_c_oracle_mp2(&hexes);
+            for (mp, c_line) in inputs.iter().zip(&expected) {
+                let start = Instant::now();
+                let r_line = run_rust_mp2(mp);
+                let elapsed = start.elapsed();
+                assert!(
+                    elapsed <= PER_INPUT_LIMIT,
+                    "msgpack timeout seed={SEED:#x} input={} elapsed={elapsed:?}",
+                    hex(mp)
+                );
+                assert_eq!(
+                    &r_line,
+                    c_line,
+                    "msgpack divergence seed={SEED:#x} input={}\nC={c_line}\nRust={r_line}",
+                    hex(mp)
+                );
+                counts.compared += 1;
+            }
         }
         processed += batch;
     }
-    println!("audit-msgpack-cases={total} seed={SEED:#x}");
+    assert_eq!(
+        counts.compared + counts.excluded_mp_ext,
+        MSGPACK_CASES,
+        "msgpack accounting mismatch seed={SEED:#x}"
+    );
+    assert!(
+        counts.excluded_mp_ext * 50 < MSGPACK_CASES,
+        "msgpack exclusions {} >= 2% of {MSGPACK_CASES} seed={SEED:#x}",
+        counts.excluded_mp_ext
+    );
+    println!(
+        "audit-msgpack-cases={}/{MSGPACK_CASES} excluded_mp_truncated_ext={} seed={SEED:#x}",
+        counts.compared, counts.excluded_mp_ext
+    );
+    counts
 }
 
-#[test]
-fn audit_differential_lookup_path_fuzz() {
+fn run_lookup_path_fuzz() -> usize {
     let mut rng = Rng(SEED ^ 0x1111_2222);
     let doc = b"sec { x = 7; Arr = [10, 20, { y = 30; \"\\u005a\" = 40; }]; } a = 1; \"A\" = 2;"
         .as_slice();
@@ -803,10 +1050,10 @@ fn audit_differential_lookup_path_fuzz() {
         );
     }
     println!("audit-lookup-cases={LOOKUP_CASES} seed={SEED:#x}");
+    LOOKUP_CASES
 }
 
-#[test]
-fn audit_differential_from_string_common_fuzz() {
+fn run_from_string_common_fuzz() -> usize {
     let mut rng = Rng(SEED ^ 0x3333_4444);
     let alphabet: &[u8] = b"abc \t\n\r\x0b\x0c\x08\\\"'0123#;{}[]";
     let mut cases = Vec::with_capacity(FROMSTR_CASES);
@@ -846,10 +1093,10 @@ fn audit_differential_from_string_common_fuzz() {
         );
     }
     println!("audit-fromstr-cases={FROMSTR_CASES} seed={SEED:#x}");
+    FROMSTR_CASES
 }
 
-#[test]
-fn audit_differential_roundtrip_fuzz() {
+fn run_roundtrip_fuzz() -> usize {
     let mut rng = Rng(SEED ^ 0x7777_8888);
     let mut hexes = Vec::with_capacity(ROUNDTRIP_CASES);
     for _ in 0..ROUNDTRIP_CASES {
@@ -865,17 +1112,23 @@ fn audit_differential_roundtrip_fuzz() {
     for (h, c_line) in hexes.iter().zip(&expected) {
         let start = Instant::now();
         let r_line = run_rust_roundtrip_hex(h).unwrap_or_else(|e| e);
-        assert!(start.elapsed() <= PER_INPUT_LIMIT);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed <= PER_INPUT_LIMIT,
+            "roundtrip timeout seed={SEED:#x} input={h} elapsed={elapsed:?}"
+        );
         assert_eq!(
             &r_line, c_line,
             "roundtrip divergence seed={SEED:#x} input={h}\nC={c_line}\nRust={r_line}"
         );
     }
     println!("audit-roundtrip-cases={ROUNDTRIP_CASES} seed={SEED:#x}");
+    ROUNDTRIP_CASES
 }
 
-#[test]
-fn audit_differential_single_bytes_floats_and_nesting() {
+fn run_single_bytes_floats_and_nesting() -> Counts {
+    let mut counts = Counts::default();
+
     // 1. All 256 single-byte UCL inputs.
     let ucl_single: Vec<FlagSpec<'_>> = (0u8..=255)
         .map(|b| (true, true, vec![], hex(&[b])))
@@ -885,23 +1138,64 @@ fn audit_differential_single_bytes_floats_and_nesting() {
         let r_line = run_rust_flags(true, true, &[], &[b]);
         assert_eq!(
             &r_line, c_line,
-            "single-byte UCL divergence b={b:#04x}\nC={c_line}\nRust={r_line}"
+            "single-byte UCL divergence seed={SEED:#x} b={b:#04x}\nC={c_line}\nRust={r_line}"
         );
+        counts.compared += 1;
     }
 
-    // 2. All non-ext single-byte MessagePack inputs.
-    let mp_bytes: Vec<u8> = (0u8..=255).filter(|&b| !is_mp_ext_marker(b)).collect();
+    // 2. All 256 single-byte MessagePack inputs.
+    let mut mp_bytes = Vec::with_capacity(256);
+    for b in 0u8..=255 {
+        if is_truncated_mp_ext(&[b]) {
+            counts.excluded_single_mp += 1;
+            continue;
+        }
+        mp_bytes.push(b);
+    }
+    assert_eq!(
+        counts.excluded_single_mp, 0,
+        "unexpected single-byte msgpack exclusion seed={SEED:#x}"
+    );
     let mp_hexes: Vec<String> = mp_bytes.iter().map(|&b| hex(&[b])).collect();
     let c_mp = run_c_oracle_mp2(&mp_hexes);
     for (&b, c_line) in mp_bytes.iter().zip(&c_mp) {
         let r_line = run_rust_mp2(&[b]);
         assert_eq!(
             &r_line, c_line,
-            "single-byte msgpack divergence b={b:#04x}\nC={c_line}\nRust={r_line}"
+            "single-byte msgpack divergence seed={SEED:#x} b={b:#04x}\nC={c_line}\nRust={r_line}"
         );
+        counts.compared += 1;
     }
 
-    // 3. Float formatting sweep.
+    // 3. Plain-int and valid-ext MessagePack cases containing bytes in 0xc7..=0xc9 / 0xd4..=0xd8.
+    let mp_examples: &[&[u8]] = &[
+        &[0x81, 0xa1, 0x61, 0xcc, 0xd4],
+        &[0x81, 0xa1, 0x61, 0xcd, 0xc7, 0x00],
+        &[0x81, 0xa1, 0x61, 0xd4, 0x01, 0x00, 0xa1, 0x62, 0x01],
+        &[0x92, 0xd4, 0x01, 0x00, 0x01],
+        &[0xd4, 0x01, 0x00],
+    ];
+    for mp in mp_examples {
+        assert!(
+            !is_truncated_mp_ext(mp),
+            "valid msgpack example excluded seed={SEED:#x} input={}",
+            hex(mp)
+        );
+    }
+    let mp_ex_hexes: Vec<String> = mp_examples.iter().map(|m| hex(m)).collect();
+    let c_ex = run_c_oracle_mp2(&mp_ex_hexes);
+    for (mp, c_line) in mp_examples.iter().zip(&c_ex) {
+        let r_line = run_rust_mp2(mp);
+        assert_eq!(
+            &r_line,
+            c_line,
+            "msgpack example divergence seed={SEED:#x} input={}\nC={c_line}\nRust={r_line}",
+            hex(mp)
+        );
+        counts.compared += 1;
+    }
+
+    // 4. Float formatting sweep.
     let mut rng = Rng(SEED ^ 0x5555_6666);
     let mut float_bits: Vec<u64> = vec![
         0.0_f64.to_bits(),
@@ -936,11 +1230,7 @@ fn audit_differential_single_bytes_floats_and_nesting() {
         f64::NAN.to_bits(),
     ];
     for _ in 0..200 {
-        let b = rng.next_u64();
-        let f = f64::from_bits(b);
-        if !f.is_nan() {
-            float_bits.push(b);
-        }
+        float_bits.push(rng.next_u64());
     }
     let c_floats = run_c_oracle_emit_float(&float_bits);
     for (&bits, c_line) in float_bits.iter().zip(&c_floats) {
@@ -958,12 +1248,13 @@ fn audit_differential_single_bytes_floats_and_nesting() {
         assert_eq!(
             &r_line,
             c_line,
-            "float emit divergence bits={bits:016x} ({:?})\nC={c_line}\nRust={r_line}",
+            "float emit divergence seed={SEED:#x} bits={bits:016x} ({:?})\nC={c_line}\nRust={r_line}",
             f64::from_bits(bits)
         );
+        counts.compared += 1;
     }
 
-    // 4. Deep nesting differential checks within MAX_DEPTH (1024).
+    // 5. Deep nesting differential checks within MAX_DEPTH (1024).
     for depth in [1usize, 16, 64, 256, 512, 1000] {
         let mut ucl = vec![b'['; depth];
         ucl.push(b'1');
@@ -972,7 +1263,11 @@ fn audit_differential_single_bytes_floats_and_nesting() {
             .pop()
             .expect("oracle line");
         let r_line = run_rust_flags(true, true, &[], &ucl);
-        assert_eq!(r_line, c_line, "deep UCL depth={depth} differs from C");
+        assert_eq!(
+            r_line, c_line,
+            "deep UCL depth={depth} differs from C seed={SEED:#x}"
+        );
+        counts.compared += 1;
 
         let mut mp = vec![0x91u8; depth];
         mp.push(0xc0);
@@ -980,34 +1275,135 @@ fn audit_differential_single_bytes_floats_and_nesting() {
         let r_mp_line = run_rust_mp2(&mp);
         assert_eq!(
             r_mp_line, c_mp_line,
-            "deep msgpack depth={depth} differs from C"
+            "deep msgpack depth={depth} differs from C seed={SEED:#x}"
         );
+        counts.compared += 1;
     }
 
-    // 5. Beyond MAX_DEPTH: Rust returns a clean error without stack overflow.
+    // 6. Beyond MAX_DEPTH: Rust-only limit checks (not counted as C comparisons).
     for depth in [2_000usize, 100_000] {
         let mut ucl = vec![b'['; depth];
         ucl.push(b'1');
         ucl.extend(std::iter::repeat_n(b']', depth));
         let mut parser = Parser::new(true, true);
-        assert!(parser.parse(&ucl).is_err(), "deep UCL depth={depth}");
+        assert!(
+            parser.parse(&ucl).is_err(),
+            "deep UCL depth={depth} expected error seed={SEED:#x}"
+        );
 
         let mut mp = vec![0x91u8; depth];
         mp.push(0xc0);
-        assert!(parse_msgpack(&mp).is_err(), "deep msgpack depth={depth}");
+        assert!(
+            parse_msgpack(&mp).is_err(),
+            "deep msgpack depth={depth} expected error seed={SEED:#x}"
+        );
     }
 
-    // 6. Large flat string & array (100 KB) match C within time limit.
+    // 7. Large flat string (100 KB) matches C within time limit.
     let big_str = format!("s = \"{}\";", "a".repeat(100_000)).into_bytes();
     let c_big = run_c_oracle(&[hex(&big_str)]).pop().expect("oracle line");
     let start = Instant::now();
     let r_big = common::run_rust_hex(&hex(&big_str));
-    assert!(start.elapsed() <= PER_INPUT_LIMIT);
-    assert_eq!(r_big, c_big, "100KB string differs from C");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed <= PER_INPUT_LIMIT,
+        "100KB string timeout seed={SEED:#x} elapsed={elapsed:?}"
+    );
+    assert_eq!(r_big, c_big, "100KB string differs from C seed={SEED:#x}");
+    counts.compared += 1;
 
     println!(
-        "audit-edge-cases=256+{}ucl_mp+{}+12+2+1 seed={SEED:#x}",
+        "audit-edge-cases=256ucl+{}mp+{}ex+{}floats+12nest+1big excluded_single_mp={} seed={SEED:#x}",
         mp_bytes.len(),
-        float_bits.len()
+        mp_examples.len(),
+        float_bits.len(),
+        counts.excluded_single_mp
+    );
+    counts
+}
+
+#[test]
+fn truncated_mp_ext_filter_unit() {
+    let valid_cases: &[&[u8]] = &[
+        &[0x81, 0xa1, 0x61, 0xcc, 0xd4],
+        &[0x81, 0xa1, 0x61, 0xcd, 0xc7, 0x00],
+        &[0x81, 0xa1, 0x61, 0xd4, 0x01, 0x00, 0xa1, 0x62, 0x01],
+        &[0x92, 0xd4, 0x01, 0x00, 0x01],
+        &[0xd4, 0x01, 0x00],
+    ];
+    for mp in valid_cases {
+        assert!(
+            !is_truncated_mp_ext(mp),
+            "expected valid case not excluded seed={SEED:#x} input={}",
+            hex(mp)
+        );
+    }
+    for b in 0u8..=255 {
+        assert!(
+            !is_truncated_mp_ext(&[b]),
+            "expected single byte not excluded seed={SEED:#x} b={b:#04x}"
+        );
+    }
+
+    let truncated_cases: &[&[u8]] = &[
+        &[0x81, 0xa1, 0x61, 0xd4, 0x01],
+        &[0x81, 0xa1, 0x61, 0xd5, 0x01, 0x02],
+        &[0x81, 0xa1, 0x61, 0xc7, 0x00],
+        &[0x81, 0xa1, 0x61, 0xc7, 0x01, 0x02],
+        &[0x81, 0xa1, 0x61, 0xd4, 0x01, 0x00, 0xa1, 0x62, 0xd4, 0x01],
+    ];
+    for mp in truncated_cases {
+        assert!(
+            is_truncated_mp_ext(mp),
+            "expected truncated ext excluded seed={SEED:#x} input={}",
+            hex(mp)
+        );
+    }
+}
+
+#[test]
+fn audit_differential_suite() {
+    let ucl = run_ucl_fuzz();
+    let mp = run_msgpack_fuzz();
+    let lookup_compared = run_lookup_path_fuzz();
+    let fromstr_compared = run_from_string_common_fuzz();
+    let roundtrip_compared = run_roundtrip_fuzz();
+    let edge = run_single_bytes_floats_and_nesting();
+
+    let compared = ucl.compared
+        + mp.compared
+        + lookup_compared
+        + fromstr_compared
+        + roundtrip_compared
+        + edge.compared;
+    let excluded_macro = ucl.excluded_macro;
+    let excluded_mp_ext = mp.excluded_mp_ext;
+    let excluded_single_mp = edge.excluded_single_mp;
+    let total_excluded = excluded_macro + excluded_mp_ext + excluded_single_mp;
+    let total_cases = compared + total_excluded;
+
+    assert!(
+        total_cases >= 50_000,
+        "total cases {total_cases} < 50,000 seed={SEED:#x}"
+    );
+    assert!(
+        compared >= 50_000,
+        "compared cases {compared} < 50,000 seed={SEED:#x}"
+    );
+    assert!(
+        excluded_mp_ext * 50 < MSGPACK_CASES,
+        "msgpack exclusions {excluded_mp_ext} >= 2% of {MSGPACK_CASES} seed={SEED:#x}"
+    );
+    assert!(
+        excluded_macro * 50 < UCL_CASES,
+        "UCL macro exclusions {excluded_macro} >= 2% of {UCL_CASES} seed={SEED:#x}"
+    );
+    assert_eq!(
+        excluded_single_mp, 0,
+        "single-byte msgpack exclusions {excluded_single_mp} != 0 seed={SEED:#x}"
+    );
+
+    println!(
+        "audit-differential-summary seed={SEED:#x} compared={compared}/{total_cases} skipped={total_excluded} excluded_macro={excluded_macro}/{UCL_CASES} excluded_mp_truncated_ext={excluded_mp_ext}/{MSGPACK_CASES} excluded_single_mp={excluded_single_mp}/256"
     );
 }

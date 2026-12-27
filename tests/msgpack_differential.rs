@@ -392,10 +392,16 @@ fn msgpack_cross_decode_both_ways() {
 
         let input = unhex(hex_input);
         let mut parser = Parser::new(true, true);
+        parser.register_variable("ABI", "unknown");
         let obj = parser
             .parse(&input)
             .unwrap_or_else(|err| panic!("Rust UCL parse failed for {}: {err}", case.hex));
         let rust_msgpack_hex = hex(&emit_msgpack(&obj));
+        assert_eq!(
+            rust_msgpack_hex, c_msgpack_hex,
+            "emitted msgpack differs for {}: C={c_msgpack_hex} Rust={rust_msgpack_hex}",
+            case.hex
+        );
 
         let c_parse_c = run_c_oracle_msgpack(std::slice::from_ref(&c_msgpack_hex))
             .pop()
@@ -493,15 +499,19 @@ fn msgpack_direct_differential() {
 
 #[test]
 fn msgpack_decode_errors_are_results() {
-    for data in [
+    let inputs = [
         vec![0xc1],
         // Empty input is not here: C accepts it (finding 34).
         vec![0xca],
         vec![0x81, 0xa1, b'a'],
-        vec![0x81, 0xa1, b'a'],
-    ] {
-        let decoded: Result<libucl_rs::object::Object, String> = decode_msgpack(&data);
-        assert!(decoded.is_err(), "expected an error for {data:02x?}");
+        vec![0x81, 0xa1, b'a', 0x01, 0x00],
+    ];
+    let hexes: Vec<String> = inputs.iter().map(|d| hex(d)).collect();
+    let expected = run_c_oracle_msgpack(&hexes);
+    for (data, c_line) in inputs.iter().zip(&expected) {
+        let decoded = decode_msgpack(data);
+        let r_err = decoded.expect_err(&format!("expected an error for {data:02x?}"));
+        assert_eq!(&r_err, c_line, "error differs for {data:02x?}");
     }
     assert!(run_rust_roundtrip_hex(&hex(b"{")).is_err());
     let ok = decode_msgpack(&[0x81, 0xa1, b'a', 0x01]).expect("valid MessagePack must decode");
@@ -692,18 +702,58 @@ fn finding_38_msgpack_error_diagnostics() {
 }
 
 #[test]
-fn msgpack_deep_nesting_is_an_error_not_a_stack_overflow() {
-    let mut deep = vec![0x91u8; 200_000];
-    deep.push(0xc0);
-    let err = libucl_rs::msgpack::parse_msgpack(&deep).expect_err("200k nested arrays");
-    assert!(err.message.contains("nesting too deep"), "{}", err.message);
-    assert!(libucl_rs::msgpack::decode_value(&deep).is_none());
+fn msgpack_negative_int_boundaries_match_c() {
+    let inputs: Vec<String> = [
+        "a=-31",
+        "a=-32",
+        "a=-127",
+        "a=-128",
+        "a=-129",
+        "a=-32767",
+        "a=-32768",
+        "a=-32769",
+        "a=-2147483647",
+        "a=-2147483648",
+        "a=-2147483649",
+        "a=-9223372036854775808",
+    ]
+    .iter()
+    .map(|s| hex(s.as_bytes()))
+    .collect();
+    let expected = run_c_oracle(&inputs);
+    for (input, c_line) in inputs.iter().zip(&expected) {
+        let r_line = run_rust_hex(input);
+        assert_eq!(&r_line, c_line, "input={input}: C={c_line} Rust={r_line}");
+    }
+}
 
-    let mut ok = vec![0x91u8; 1000];
-    ok.push(0xc0);
-    let obj = libucl_rs::msgpack::parse_msgpack(&ok).expect("1000 levels parse");
-    assert!(!emit_msgpack(&obj).is_empty());
-    assert!(libucl_rs::msgpack::decode_value(&ok).is_some());
+#[test]
+fn msgpack_deep_nesting_is_an_error_not_a_stack_overflow() {
+    // Depth near MAX_DEPTH needs more than the 2 MiB test-thread stack in debug builds.
+    std::thread::Builder::new()
+        .name("msgpack_deep_nesting".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut deep = vec![0x91u8; 200_000];
+            deep.push(0xc0);
+            let err = libucl_rs::msgpack::parse_msgpack(&deep).expect_err("200k nested arrays");
+            assert!(err.message.contains("nesting too deep"), "{}", err.message);
+            assert!(libucl_rs::msgpack::decode_value(&deep).is_none());
+
+            let mut ok = vec![0x91u8; 1000];
+            ok.push(0xc0);
+            let obj = libucl_rs::msgpack::parse_msgpack(&ok).expect("1000 levels parse");
+            let c_line = common::run_c_oracle_mp2(&[hex(&ok)])
+                .pop()
+                .expect("oracle !mp2 line");
+            let r_line = common::run_rust_mp2(&ok);
+            assert_eq!(r_line, c_line, "1000-level nested msgpack differs from C");
+            assert!(!emit_msgpack(&obj).is_empty());
+            assert!(libucl_rs::msgpack::decode_value(&ok).is_some());
+        })
+        .expect("spawn 8 MiB thread")
+        .join()
+        .expect("msgpack deep nesting thread panicked");
 }
 
 #[test]

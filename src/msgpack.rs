@@ -81,8 +81,14 @@ pub fn encode_value(obj: &Object, out: &mut Vec<u8>) {
             // writes only the first value for each key.
             let mut seen = HashSet::new();
             let mut kv: Vec<(&Vec<u8>, &Object)> = Vec::new();
+            let caseless = m.is_caseless();
             for (k, v) in m.entries() {
-                if seen.insert(k.clone()) {
+                let norm = if caseless {
+                    k.to_ascii_lowercase()
+                } else {
+                    k.clone()
+                };
+                if seen.insert(norm) {
                     kv.push((k, v));
                 }
             }
@@ -123,16 +129,19 @@ fn encode_int(i: i64, out: &mut Vec<u8>) {
             out.extend_from_slice(&u.to_be_bytes());
         }
     } else {
-        if i >= -31 {
+        // Mirror C's `ucl_emitter_print_int_msgpack`: uses `uval = abs(val)`
+        // compared against signed `INT*_MAX` bounds.
+        let uval = i.unsigned_abs();
+        if i > -(1 << 5) {
             // C's nonstandard negative fixint range: `0xe0 | abs(i)`.
-            out.push(0xe0u8 | (i.unsigned_abs() as u8));
-        } else if i >= -128 {
+            out.push(0xe0u8 | (uval as u8));
+        } else if uval <= i8::MAX as u64 {
             out.push(MP_INT8);
             out.push(i as i8 as u8);
-        } else if i >= -32768 {
+        } else if uval <= i16::MAX as u64 {
             out.push(MP_INT16);
             out.extend_from_slice(&(i as i16).to_be_bytes());
-        } else if i >= -2147483648 {
+        } else if uval <= i32::MAX as u64 {
             out.push(MP_INT32);
             out.extend_from_slice(&(i as i32).to_be_bytes());
         } else {

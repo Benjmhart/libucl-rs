@@ -35,6 +35,7 @@ fn main() {
             manifest_dir.join("tests/c_oracle.c"),
             upstream.join("src/ucl_parser.c"),
             upstream.join("src/ucl_emitter.c"),
+            upstream.join("src/ucl_emitter_streamline.c"),
             upstream.join("src/ucl_emitter_utils.c"),
             upstream.join("src/ucl_hash.c"),
             upstream.join("src/ucl_msgpack.c"),

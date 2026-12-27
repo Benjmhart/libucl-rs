@@ -769,6 +769,7 @@ impl Parser {
             Val::Arr(items) => Object::Array(items.into_iter().map(|i| self.build(i)).collect()),
             Val::Obj(obj) => {
                 let mut map = Map::with_capacity(obj.entries.len());
+                map.set_caseless(self.lowercase_keys);
                 for chain in obj.entries {
                     for nid in chain {
                         let key = std::mem::take(&mut self.nodes[nid].key);

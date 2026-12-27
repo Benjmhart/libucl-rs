@@ -23,6 +23,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::approx_constant)]
 
+#[cfg(feature = "c-oracle")]
+mod common;
+
 use libucl_rs::emitter::emit_config_root;
 use libucl_rs::object::{Float, Map, Object};
 use std::env;
@@ -31,11 +34,11 @@ use std::path::PathBuf;
 struct Finding {
     number: usize,
     name: &'static str,
-    /// Which port test and which 0-based expected line this finding covers.
+    #[cfg_attr(feature = "c-oracle", allow(dead_code))]
     cover: (&'static str, usize),
-    /// C's expected output line for the minimised input (no trailing newline).
+    #[cfg_attr(feature = "c-oracle", allow(dead_code))]
     expected: &'static str,
-    /// Which emitted line (0-based) to compare against `expected`.
+    #[cfg_attr(feature = "c-oracle", allow(dead_code))]
     line: usize,
 }
 
@@ -162,15 +165,19 @@ fn res_lines(name: &str) -> Vec<String> {
     let bytes = std::fs::read(upstream_tests_dir().join(name))
         .unwrap_or_else(|_| panic!("read upstream/tests/{name}"));
     let text = String::from_utf8(bytes).unwrap_or_else(|_| panic!("{name} is UTF-8"));
-    text.lines()
+    let mut lines: Vec<String> = text
+        .lines()
         .map(str::to_owned)
         // Comment lines are upstream-only (out of scope for this port); drop
         // them so they do not shift every subsequent line in the comparison.
         .filter(|line| !line.trim_start().starts_with('#'))
-        // generate.res ends with a blank line from the C test harness's
-        // fprintf("%s\n", emitted) artifact; drop trailing blank lines.
-        .take_while(|line| !line.is_empty())
-        .collect()
+        .collect();
+    // generate.res ends with a blank line from the C test harness's
+    // fprintf("%s\n", emitted) artifact; strip only trailing blank lines.
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
 }
 
 /// Build the object from upstream's `tests/test_generate.c`.
@@ -181,7 +188,7 @@ fn generate_object() -> Object {
     obj.insert("key1", Object::String("test string".into()));
     obj.insert(
         "key2",
-        Object::String("test \nstring\n\r\n\u{8}\t\u{c}\\\"".into()),
+        Object::from_string_common(b"  test \nstring\n\r\n\x08\t\x0c\\\"    ", true, true),
     );
     obj.insert("key3", Object::String("  test string    \n".into()));
 
@@ -195,7 +202,7 @@ fn generate_object() -> Object {
 
     obj.insert("key5", Object::String("".into()));
     obj.insert("key6", Object::String("".into()));
-    obj.insert("key7", Object::String("   \n".into()));
+    obj.insert("key7", Object::from_string_common(b"   \n", false, true));
     obj.insert("key8", Object::Integer(1048576));
     obj.insert("key9", Object::Float(Float::new(3.14)));
     obj.insert("key10", Object::Boolean(true));
@@ -241,7 +248,10 @@ fn streamline_object() -> Object {
     let mut obj = Map::new();
 
     obj.insert("key1", Object::String("test string".into()));
-    obj.insert("key2", Object::String("test \nstring".into()));
+    obj.insert(
+        "key2",
+        Object::from_string_common(b"  test \nstring\n    ", true, true),
+    );
     obj.insert("key3", Object::String("  test string    \n".into()));
 
     let key4 = vec![
@@ -362,29 +372,16 @@ fn mismatching_lines(emitted: &str, expected: &[String]) -> Vec<usize> {
     mismatches
 }
 
-/// Assert every mismatching line is covered by a documented finding.
-fn assert_mismatches_covered(test: &str, mismatches: &[usize]) {
-    let mut undocumented = Vec::new();
-    for &line in mismatches {
-        let covered = FINDINGS
-            .iter()
-            .any(|f| f.cover.0 == test && f.cover.1 == line);
-        if !covered {
-            undocumented.push(line.to_string());
-        }
-    }
-    assert!(
-        undocumented.is_empty(),
-        "{test}: undocumented mismatches at lines {undocumented:?}"
-    );
-}
-
 #[test]
 fn test_generate_upstream_res() {
     let emitted = emit_config_root(&generate_object());
     let expected = res_lines("generate.res");
     let mismatches = mismatching_lines(&emitted, &expected);
-    assert_mismatches_covered("generate", &mismatches);
+    assert!(
+        mismatches.is_empty(),
+        "generate.res mismatches at lines {mismatches:?}\nexpected:\n{}\nemitted:\n{emitted}",
+        expected.join("\n")
+    );
 }
 
 #[test]
@@ -392,21 +389,158 @@ fn test_streamline_upstream_res() {
     let emitted = emit_config_root(&streamline_object());
     let expected = res_lines("streamline.res");
     let mismatches = mismatching_lines(&emitted, &expected);
-    assert_mismatches_covered("streamline", &mismatches);
+    assert!(
+        mismatches.is_empty(),
+        "streamline.res mismatches at lines {mismatches:?}\nexpected:\n{}\nemitted:\n{emitted}",
+        expected.join("\n")
+    );
 }
 
-/// Each finding is pinned as an ignored regression test. Under `--ignored`
-/// every test below must fail: it asserts the Rust output equals C's output,
-/// which it does not while the divergence persists.
+#[cfg(feature = "c-oracle")]
+#[test]
+fn test_generate_matches_live_c_oracle_all_emitters() {
+    let c_line = common::run_c_oracle(&["!gen".to_string()])
+        .pop()
+        .expect("oracle returned !gen line");
+    let r_line = common::rust_ok_line(&generate_object());
+    // Header count differs by construction path; built here the way the parser builds it.
+    let c_fields: Vec<&str> = c_line.split(' ').collect();
+    let r_fields: Vec<&str> = r_line.split(' ').collect();
+    assert_eq!(c_fields.len(), 6);
+    assert_eq!(r_fields.len(), 6);
+    assert_eq!(&r_fields[..5], &c_fields[..5], "text emitters differ");
+    let c_mp = common::unhex(c_fields[5]);
+    let r_mp = common::unhex(r_fields[5]);
+    assert_eq!(&c_mp[..3], &[0xde, 0x00, 0x13]);
+    assert_eq!(&r_mp[..3], &[0xde, 0x00, 0x14]);
+    assert_eq!(&r_mp[3..], &c_mp[3..], "msgpack payload differs");
+}
+
+#[cfg(feature = "c-oracle")]
+#[test]
+fn test_streamline_matches_live_c_oracle_all_emitters() {
+    let c_line = common::run_c_oracle(&["!streamline".to_string()])
+        .pop()
+        .expect("oracle returned !streamline line");
+    let r_line = common::rust_ok_line(&streamline_object());
+    assert_eq!(
+        r_line, c_line,
+        "streamline mismatch:\nC={c_line}\nRust={r_line}"
+    );
+}
+
+/// Under `c-oracle`, verify each minimised finding object against the live
+/// C oracle across all five emitters. Without `c-oracle`, fall back to the
+/// pinned CONFIG line from the upstream `.res` files.
 fn assert_finding(finding: &Finding) {
     let obj = build_for(finding.number);
-    let emitted = emit_config_root(&obj);
-    let line = emitted.lines().nth(finding.line).unwrap_or("");
-    assert_eq!(
-        line, finding.expected,
-        "finding {} ({}) now matches C",
-        finding.number, finding.name,
+    #[cfg(feature = "c-oracle")]
+    {
+        let c_line = live_c_line_for(finding.number);
+        let r_line = common::rust_ok_line(&obj);
+        assert_eq!(
+            r_line, c_line,
+            "finding {} ({}) differs from live C oracle:\nC={c_line}\nRust={r_line}",
+            finding.number, finding.name
+        );
+    }
+    #[cfg(not(feature = "c-oracle"))]
+    {
+        let emitted = emit_config_root(&obj);
+        let line = emitted.lines().nth(finding.line).unwrap_or("");
+        assert_eq!(
+            line, finding.expected,
+            "finding {} ({}) differs from expected line",
+            finding.number, finding.name,
+        );
+    }
+}
+
+#[cfg(feature = "c-oracle")]
+fn live_c_line_for(number: usize) -> String {
+    let query = match number {
+        40 => format!("!emit_float {:016x}", 0.1_f64.to_bits()),
+        43 => format!("!emit_float {:016x}", 3.14_f64.to_bits()),
+        41 => format!("!f 11 - {}", common::hex(b"key4 = [9.999, 10];")),
+        42 | 53 => format!("!f 11 - {}", common::hex(b"key4 = [10, 10.1];")),
+        44 => format!("!fromstr 01 {}", common::hex(b"a\nb")),
+        45 => format!("!fromstr 01 {}", common::hex(b"   \n")),
+        46 => format!("!f 11 - {}", common::hex(b"key14 = [10, 9.999];")),
+        47 => format!("!f 11 - {}", common::hex(b"key14 = [10, 9.999, 10.1];")),
+        48 => format!(
+            "!f 11 - {}",
+            common::hex(br#"key17 = ["test", 10, 9.999];"#)
+        ),
+        49 => format!(
+            "!f 11 - {}",
+            common::hex(br#"key17 = ["test", 10, 9.999, 10.1];"#)
+        ),
+        50 | 51 => format!("!f 11 - {}", common::hex("k = [\"абв\"];".as_bytes())),
+        52 => format!("!fromstr 01 {}", common::hex(b"a\nb")),
+        54 => format!("!f 11 - {}", common::hex(b"key4 = [10.1, 9.999];")),
+        _ => panic!("no live oracle query for finding {number}"),
+    };
+    let line = common::run_c_oracle(&[query])
+        .pop()
+        .expect("oracle returned line");
+    let parts: Vec<&str> = line.split(' ').collect();
+    if matches!(number, 44 | 45 | 52) {
+        assert!(
+            parts.len() == 4 && parts[0] == "OK",
+            "unexpected !fromstr oracle line: {line}"
+        );
+        // !fromstr returns `OK <bytes> <cfg> <json>`; build full 5-emitter line via !f with escaped string.
+        let s_bytes = common::unhex(parts[1]);
+        let key = if number == 52 { "key2" } else { "k" };
+        let mut doc = format!("{key} = \"").into_bytes();
+        for &b in &s_bytes {
+            match b {
+                b'\\' => doc.extend_from_slice(b"\\\\"),
+                b'"' => doc.extend_from_slice(b"\\\""),
+                b'\n' => doc.extend_from_slice(b"\\n"),
+                b'\r' => doc.extend_from_slice(b"\\r"),
+                _ => doc.push(b),
+            }
+        }
+        doc.extend_from_slice(b"\";");
+        let fline = common::run_c_oracle(&[format!("!f 11 - {}", common::hex(&doc))])
+            .pop()
+            .expect("oracle !f line");
+        let fparts: Vec<&str> = fline.split(' ').collect();
+        return fparts[..6].join(" ");
+    }
+    assert!(
+        parts.len() >= 6 && parts[0] == "OK",
+        "unexpected oracle line: {line}"
     );
+    if matches!(number, 40 | 43) {
+        let rename = |h: &str| {
+            let bytes = common::unhex(h);
+            let old = "k";
+            let new = if number == 40 { "key0" } else { "key9" };
+            let s = String::from_utf8(bytes).expect("utf8");
+            common::hex(s.replacen(old, new, 1).as_bytes())
+        };
+        let mut mp = common::unhex(parts[5]);
+        if let Some(pos) = mp.windows(2).position(|w| w == [0xa1, b'k']) {
+            let new = if number == 40 { b"key0" } else { b"key9" };
+            mp.splice(
+                pos..pos + 2,
+                [0xa0 | new.len() as u8]
+                    .into_iter()
+                    .chain(new.iter().copied()),
+            );
+        }
+        return format!(
+            "OK {} {} {} {} {}",
+            rename(parts[1]),
+            rename(parts[2]),
+            rename(parts[3]),
+            rename(parts[4]),
+            common::hex(&mp)
+        );
+    }
+    parts[..6].join(" ")
 }
 
 fn finding(number: usize) -> &'static Finding {

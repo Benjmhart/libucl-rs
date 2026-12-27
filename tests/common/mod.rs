@@ -116,6 +116,7 @@ pub fn run_c_oracle(inputs: &[String]) -> Vec<String> {
 pub fn run_rust_hex(hex_input: &str) -> String {
     let input = unhex(hex_input);
     let mut parser = Parser::new(true, true);
+    parser.register_variable("ABI", "unknown");
     match parser.parse(&input) {
         Ok(obj) => {
             let config = emit_config_bytes(&obj);
@@ -275,7 +276,16 @@ pub fn run_c_oracle_roundtrip(hex_inputs: &[String]) -> Vec<String> {
 pub fn run_rust_roundtrip_hex(hex_input: &str) -> Result<String, String> {
     let input = unhex(hex_input);
     let mut parser = Parser::new(true, true);
-    let obj = parser.parse(&input).map_err(|err| err.to_string())?;
+    parser.register_variable("ABI", "unknown");
+    let obj = parser.parse(&input).map_err(|err| {
+        format!(
+            "ERR {} {} {} {}",
+            err.code.as_c(),
+            hex(err.message.as_bytes()),
+            err.line,
+            err.column
+        )
+    })?;
     let packed = emit_msgpack(&obj);
     let decoded = decode_msgpack(&packed)?;
     Ok(rust_ok_line(&decoded))
@@ -287,6 +297,233 @@ pub fn run_rust_msgpack_hex(hex_input: &str) -> Result<String, String> {
     let input = unhex(hex_input);
     let obj = decode_msgpack(&input)?;
     Ok(rust_ok_line(&obj))
+}
+
+/// Serialize a Rust `Object` in the exact canonical tree format used by the
+/// C oracle's `print_tree`, including IEEE-754 float bits.
+#[allow(dead_code)]
+pub fn rust_tree(obj: &libucl_rs::object::Object) -> String {
+    let mut out = String::new();
+    write_rust_tree(obj, &mut out);
+    out
+}
+
+fn write_rust_tree(obj: &libucl_rs::object::Object, out: &mut String) {
+    use libucl_rs::object::Object;
+    match obj {
+        Object::Null => out.push('N'),
+        Object::Boolean(b) => out.push_str(if *b { "B1" } else { "B0" }),
+        Object::Integer(i) => out.push_str(&format!("I{i}")),
+        Object::Float(f) => out.push_str(&format!("F{:016x}", f.inner().to_bits())),
+        Object::String(s) => {
+            out.push_str("S:");
+            out.push_str(&hex(s));
+        }
+        Object::SquotedString(s) => {
+            out.push_str("Q:");
+            out.push_str(&hex(s));
+        }
+        Object::MultilineString(s) => {
+            out.push_str("M:");
+            out.push_str(&hex(s));
+        }
+        Object::Binary(s) => {
+            out.push_str("Y:");
+            out.push_str(&hex(s));
+        }
+        Object::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_rust_tree(item, out);
+            }
+            out.push(']');
+        }
+        Object::Map(map) => {
+            // Group entries by key in first-appearance order so multi-value
+            // chains match C's `ucl_object_iterate` + `LL_FOREACH`.
+            let mut groups: Vec<Vec<(usize, &[u8], &Object)>> = Vec::new();
+            let mut index: std::collections::HashMap<Vec<u8>, usize> =
+                std::collections::HashMap::new();
+            let caseless = map.is_caseless();
+            for (i, (k, v)) in map.entries().iter().enumerate() {
+                let norm = if caseless {
+                    k.to_ascii_lowercase()
+                } else {
+                    k.clone()
+                };
+                match index.get(&norm) {
+                    Some(&slot) => groups[slot].push((i, k.as_slice(), v)),
+                    None => {
+                        index.insert(norm, groups.len());
+                        groups.push(vec![(i, k.as_slice(), v)]);
+                    }
+                }
+            }
+            out.push('{');
+            for (gi, chain) in groups.iter().enumerate() {
+                if gi > 0 {
+                    out.push(',');
+                }
+                for (ei, (idx, k, v)) in chain.iter().enumerate() {
+                    if ei > 0 {
+                        out.push(';');
+                    }
+                    out.push_str(&hex(k));
+                    out.push(if map.key_escaped(*idx) { '!' } else { '=' });
+                    write_rust_tree(v, out);
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Format an `Object` plus tree and parser line/column as an oracle `!f`/`!mp2` line.
+#[allow(dead_code)]
+pub fn rust_ok_line_ex(obj: &libucl_rs::object::Object, line: u32, col: u32) -> String {
+    format!("{} {} {line} {col}", rust_ok_line(obj), rust_tree(obj))
+}
+
+/// Format a `UclError` as an oracle `ERR` line.
+#[allow(dead_code)]
+pub fn rust_err_line(err: &libucl_rs::error::UclError) -> String {
+    format!(
+        "ERR {} {} {} {}",
+        err.code.as_c(),
+        hex(err.message.as_bytes()),
+        err.line,
+        err.column
+    )
+}
+
+/// Encode variable registrations for the C oracle `!f` command.
+#[allow(dead_code)]
+pub fn format_vars_spec(vars: &[(&str, &str)]) -> String {
+    if vars.is_empty() {
+        return "-".to_string();
+    }
+    vars.iter()
+        .map(|(k, v)| format!("{}={}", hex(k.as_bytes()), hex(v.as_bytes())))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Specification for a `!f` oracle query: `(disable_macro, lowercase_keys, vars, doc_hex)`.
+#[allow(dead_code)]
+pub type FlagSpec<'a> = (bool, bool, Vec<(&'a str, &'a str)>, String);
+
+/// Run the C oracle with explicit flags and variables (`!f`).
+#[allow(dead_code)]
+pub fn run_c_oracle_flags(specs: &[FlagSpec<'_>]) -> Vec<String> {
+    let lines: Vec<String> = specs
+        .iter()
+        .map(|(dm, lc, vars, doc_hex)| {
+            format!(
+                "!f {}{} {} {doc_hex}",
+                u8::from(*dm),
+                u8::from(*lc),
+                format_vars_spec(vars)
+            )
+        })
+        .collect();
+    run_c_oracle(&lines)
+}
+
+/// Run the Rust parser with explicit flags and variables, returning the full
+/// `!f` line format including canonical tree, line, and column.
+#[allow(dead_code)]
+pub fn run_rust_flags(
+    disable_macro: bool,
+    lowercase_keys: bool,
+    vars: &[(&str, &str)],
+    doc: &[u8],
+) -> String {
+    let mut parser = Parser::new(disable_macro, lowercase_keys);
+    for (k, v) in vars {
+        parser.register_variable(*k, *v);
+    }
+    match parser.parse(doc) {
+        Ok(obj) => {
+            assert!(!parser.has_error(), "has_error must be false on Ok");
+            assert!(parser.error().is_none(), "error() must be None on Ok");
+            rust_ok_line_ex(&obj, parser.line(), parser.column())
+        }
+        Err(err) => {
+            assert!(parser.has_error(), "has_error must be true on Err");
+            assert!(parser.error().is_some(), "error() must be Some on Err");
+            rust_err_line(&err)
+        }
+    }
+}
+
+/// Run the C oracle in `!mp2` mode (includes canonical tree and line/col).
+#[allow(dead_code)]
+pub fn run_c_oracle_mp2(hex_inputs: &[String]) -> Vec<String> {
+    let lines: Vec<String> = hex_inputs
+        .iter()
+        .map(|input| format!("!mp2 {input}"))
+        .collect();
+    run_c_oracle(&lines)
+}
+
+/// Run the Rust MessagePack parser in `!mp2` line format.
+#[allow(dead_code)]
+pub fn run_rust_mp2(data: &[u8]) -> String {
+    match libucl_rs::msgpack::parse_msgpack(data) {
+        Ok(obj) => rust_ok_line_ex(&obj, 1, 0),
+        Err(err) => rust_err_line(&err),
+    }
+}
+
+/// Fetch C's `ucl_chartable[256]`.
+#[allow(dead_code)]
+pub fn run_c_oracle_chartable() -> [u16; 256] {
+    let lines = run_c_oracle(&["!chartable".to_string()]);
+    let vals: Vec<u16> = lines[0]
+        .split(' ')
+        .map(|tok| u16::from_str_radix(tok, 16).expect("chartable hex"))
+        .collect();
+    assert_eq!(vals.len(), 256, "expected 256 chartable entries");
+    vals.try_into().expect("256 entries")
+}
+
+/// Run the C oracle `!lookup` command.
+#[allow(dead_code)]
+pub fn run_c_oracle_lookup(queries: &[(bool, String, String)]) -> Vec<String> {
+    let lines: Vec<String> = queries
+        .iter()
+        .map(|(lc, doc_hex, path_hex)| format!("!lookup {} {doc_hex} {path_hex}", u8::from(*lc)))
+        .collect();
+    run_c_oracle(&lines)
+}
+
+/// Run the C oracle `!fromstr` command.
+#[allow(dead_code)]
+pub fn run_c_oracle_fromstr(cases: &[(bool, bool, String)]) -> Vec<String> {
+    let lines: Vec<String> = cases
+        .iter()
+        .map(|(trim, escape, data_hex)| {
+            format!(
+                "!fromstr {}{} {data_hex}",
+                u8::from(*trim),
+                u8::from(*escape)
+            )
+        })
+        .collect();
+    run_c_oracle(&lines)
+}
+
+/// Run the C oracle `!emit_float` command on IEEE-754 bit patterns.
+#[allow(dead_code)]
+pub fn run_c_oracle_emit_float(bits_list: &[u64]) -> Vec<String> {
+    let lines: Vec<String> = bits_list
+        .iter()
+        .map(|bits| format!("!emit_float {bits:016x}"))
+        .collect();
+    run_c_oracle(&lines)
 }
 
 /// Locate the oracle binary for performance tests.

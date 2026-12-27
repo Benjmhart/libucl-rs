@@ -405,17 +405,23 @@ fn emit_scalar(out: &mut Out, ctx: &Ctx, obj: &Object) {
 /// values of repeated keys into an implicit-array chain (mirroring C's hash
 /// iteration with `next` chains). Each value keeps its own key flags.
 fn grouped_entries(m: &Map) -> Vec<Vec<(Key<'_>, &Object)>> {
-    let mut index: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let mut out: Vec<Vec<(Key, &Object)>> = Vec::new();
+    let caseless = m.is_caseless();
     for (i, (k, v)) in m.entries().iter().enumerate() {
         let key = Key {
             bytes: k,
             escape: m.key_escaped(i),
         };
-        match index.get(k.as_slice()) {
+        let lookup = if caseless {
+            k.to_ascii_lowercase()
+        } else {
+            k.clone()
+        };
+        match index.get(&lookup) {
             Some(&slot) => out[slot].push((key, v)),
             None => {
-                index.insert(k, out.len());
+                index.insert(lookup, out.len());
                 out.push(vec![(key, v)]);
             }
         }

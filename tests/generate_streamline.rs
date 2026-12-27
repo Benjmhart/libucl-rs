@@ -405,9 +405,7 @@ fn test_generate_matches_live_c_oracle_all_emitters() {
     let r_line = common::rust_ok_line(&generate_object());
     // C's `ucl_object_insert_key` increments `obj->len` only for distinct keys
     // (19 = 0x13), while `ucl_parser_process_object_element` increments it for
-    // every entry including duplicate key4 (20 = 0x14). Likewise,
-    // `ucl_array_merge` in `test_generate.c:189` leaves `ar2->len == 2` while
-    // appending all 8 elements of `ar1` (0x92 vs 0x99).
+    // every entry including duplicate key4 (20 = 0x14).
     let c_fields: Vec<&str> = c_line.split(' ').collect();
     let r_fields: Vec<&str> = r_line.split(' ').collect();
     assert_eq!(c_fields.len(), 6);
@@ -417,25 +415,7 @@ fn test_generate_matches_live_c_oracle_all_emitters() {
     let r_mp = common::unhex(r_fields[5]);
     assert_eq!(&c_mp[..3], &[0xde, 0x00, 0x13]);
     assert_eq!(&r_mp[..3], &[0xde, 0x00, 0x14]);
-    let key17_marker = b"\xa5key17";
-    let c_pos = c_mp
-        .windows(key17_marker.len())
-        .position(|w| w == key17_marker)
-        .expect("key17 in C msgpack")
-        + key17_marker.len();
-    let r_pos = r_mp
-        .windows(key17_marker.len())
-        .position(|w| w == key17_marker)
-        .expect("key17 in Rust msgpack")
-        + key17_marker.len();
-    assert_eq!(c_mp[c_pos], 0x92);
-    assert_eq!(r_mp[r_pos], 0x99);
-    assert_eq!(&r_mp[3..r_pos], &c_mp[3..c_pos], "msgpack prefix differs");
-    assert_eq!(
-        &r_mp[r_pos + 1..],
-        &c_mp[c_pos + 1..],
-        "msgpack key17 payload differs"
-    );
+    assert_eq!(&r_mp[3..], &c_mp[3..], "msgpack payload differs");
 }
 
 #[cfg(feature = "c-oracle")]

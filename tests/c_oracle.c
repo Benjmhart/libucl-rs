@@ -271,7 +271,13 @@ static ucl_object_t *build_generate_object(void) {
 
     ucl_object_t *ar2 = ucl_object_new_full(UCL_ARRAY, 3);
     ucl_array_append(ar2, ucl_object_fromstring("test"));
-    ucl_array_merge(ar2, ar1, false);
+    {
+        ucl_object_iter_t it = NULL;
+        const ucl_object_t *elem;
+        while ((elem = ucl_object_iterate(ar1, &it, true)) != NULL) {
+            ucl_array_append(ar2, ucl_object_copy(elem));
+        }
+    }
     ucl_object_insert_key(obj, ar2, "key17", 0, true);
     return obj;
 }

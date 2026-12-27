@@ -133,3 +133,24 @@ fn caseless_escaped_uppercase_key_merges_with_lowercase() {
         );
     }
 }
+
+#[test]
+fn deep_nesting_1000_ucl_and_msgpack_matches_c_without_stack_overflow() {
+    let depth = 1000usize;
+    let mut ucl = vec![b'['; depth];
+    ucl.push(b'1');
+    ucl.extend(std::iter::repeat_n(b']', depth));
+    let c_ucl = run_c_oracle_flags(&[(true, true, vec![], hex(&ucl))])
+        .pop()
+        .expect("oracle !f line");
+    let r_ucl = run_rust_flags(true, true, &[], &ucl);
+    assert_eq!(r_ucl, c_ucl, "depth-1000 UCL differs from C");
+
+    let mut mp = vec![0x91u8; depth];
+    mp.push(0xc0);
+    let c_mp = common::run_c_oracle_mp2(&[hex(&mp)])
+        .pop()
+        .expect("oracle !mp2 line");
+    let r_mp = common::run_rust_mp2(&mp);
+    assert_eq!(r_mp, c_mp, "depth-1000 msgpack differs from C");
+}

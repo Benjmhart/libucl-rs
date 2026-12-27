@@ -97,10 +97,178 @@ struct Key<'a> {
 
 type Out = Vec<u8>;
 
-fn emit_with_kind(obj: &Object, kind: EmitterKind) -> Vec<u8> {
+fn emit_with_kind(root: &Object, kind: EmitterKind) -> Vec<u8> {
+    enum Work<'a> {
+        Elt {
+            obj: &'a Object,
+            first: bool,
+            key: Option<Key<'a>>,
+            top: bool,
+        },
+        ImplicitArray {
+            head: &'a Object,
+            key: Key<'a>,
+            chain: Vec<&'a Object>,
+            first: bool,
+        },
+        EndObj {
+            obj: &'a Object,
+            top: bool,
+        },
+        EndArr {
+            obj: &'a Object,
+            top: bool,
+        },
+    }
+
     let mut out = Vec::new();
     let mut ctx = Ctx { kind, indent: 0 };
-    emit_elt(&mut out, &mut ctx, obj, true, None, true);
+    let mut stack = vec![Work::Elt {
+        obj: root,
+        first: true,
+        key: None,
+        top: true,
+    }];
+
+    while let Some(item) = stack.pop() {
+        match item {
+            Work::EndObj { obj, top } => emit_end_object(&mut out, &mut ctx, obj, top),
+            Work::EndArr { obj, top } => emit_end_array(&mut out, &mut ctx, obj, top),
+            Work::ImplicitArray {
+                head,
+                key,
+                chain,
+                first,
+            } => {
+                if !first {
+                    write_implicit_separator(&mut out, &ctx);
+                }
+                if !ctx.compact() {
+                    write_indent(&mut out, ctx.indent);
+                }
+                write_key(&mut out, &ctx, Some(key), head);
+                if ctx.compact() {
+                    out.push(b'[');
+                } else {
+                    out.extend_from_slice(b"[\n");
+                }
+                ctx.indent += 1;
+                stack.push(Work::EndArr {
+                    obj: head,
+                    top: false,
+                });
+                if let Object::Array(arr) = head {
+                    for (i, v) in arr.iter().enumerate().rev() {
+                        stack.push(Work::Elt {
+                            obj: v,
+                            first: i == 0,
+                            key: None,
+                            top: false,
+                        });
+                    }
+                } else {
+                    for (i, v) in chain.into_iter().enumerate().rev() {
+                        stack.push(Work::Elt {
+                            obj: v,
+                            first: i == 0,
+                            key: None,
+                            top: false,
+                        });
+                    }
+                }
+            }
+            Work::Elt {
+                obj,
+                first,
+                key,
+                top,
+            } => {
+                if ctx.kind != EmitterKind::Config && !first {
+                    write_separator(&mut out, &ctx);
+                }
+                if !ctx.compact() {
+                    write_indent(&mut out, ctx.indent);
+                }
+                match obj {
+                    Object::Map(m) => {
+                        write_key(&mut out, &ctx, key, obj);
+                        if is_ident_top(&ctx, top) {
+                            if ctx.compact() {
+                                out.push(b'{');
+                            } else {
+                                out.extend_from_slice(b"{\n");
+                            }
+                            ctx.indent += 1;
+                        }
+                        stack.push(Work::EndObj { obj, top });
+                        let groups = grouped_entries(m);
+                        if ctx.kind == EmitterKind::Config {
+                            let mut flat = Vec::new();
+                            for values in groups {
+                                for (k, v) in values {
+                                    flat.push((k, v));
+                                }
+                            }
+                            for (i, (k, v)) in flat.into_iter().enumerate().rev() {
+                                stack.push(Work::Elt {
+                                    obj: v,
+                                    first: i == 0,
+                                    key: Some(k),
+                                    top: false,
+                                });
+                            }
+                        } else {
+                            for (i, values) in groups.into_iter().enumerate().rev() {
+                                let is_first = i == 0;
+                                if values.len() > 1 {
+                                    let head = values[0].1;
+                                    let k = values[0].0;
+                                    let chain = values.into_iter().map(|(_, v)| v).collect();
+                                    stack.push(Work::ImplicitArray {
+                                        head,
+                                        key: k,
+                                        chain,
+                                        first: is_first,
+                                    });
+                                } else {
+                                    let (k, v) = values[0];
+                                    stack.push(Work::Elt {
+                                        obj: v,
+                                        first: is_first,
+                                        key: Some(k),
+                                        top: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Object::Array(arr) => {
+                        write_key(&mut out, &ctx, key, obj);
+                        if ctx.compact() {
+                            out.push(b'[');
+                        } else {
+                            out.extend_from_slice(b"[\n");
+                        }
+                        ctx.indent += 1;
+                        stack.push(Work::EndArr { obj, top });
+                        for (i, v) in arr.iter().enumerate().rev() {
+                            stack.push(Work::Elt {
+                                obj: v,
+                                first: i == 0,
+                                key: None,
+                                top: false,
+                            });
+                        }
+                    }
+                    _ => {
+                        write_key(&mut out, &ctx, key, obj);
+                        emit_scalar(&mut out, &ctx, obj);
+                        finish_object(&mut out, &ctx, obj, top, key.is_none());
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -233,75 +401,6 @@ fn is_ident_top(ctx: &Ctx, top: bool) -> bool {
     ctx.kind == EmitterKind::Json || ctx.kind == EmitterKind::JsonCompact || !top
 }
 
-/// Mirror C's `ucl_emitter_common_elt`.
-fn emit_elt(out: &mut Out, ctx: &mut Ctx, obj: &Object, first: bool, key: Option<Key>, top: bool) {
-    if ctx.kind != EmitterKind::Config && !first {
-        write_separator(out, ctx);
-    }
-    if !ctx.compact() {
-        write_indent(out, ctx.indent);
-    }
-    match obj {
-        Object::Map(_) => {
-            emit_start_object(out, ctx, obj, key, top);
-            emit_end_object(out, ctx, obj, top);
-        }
-        Object::Array(_) => {
-            emit_start_array(out, ctx, obj, key, None);
-            emit_end_array(out, ctx, obj, top);
-        }
-        _ => {
-            write_key(out, ctx, key, obj);
-            emit_scalar(out, ctx, obj);
-            finish_object(out, ctx, obj, top, key.is_none());
-        }
-    }
-}
-
-/// Mirror C's `ucl_emitter_common_start_object`.
-fn emit_start_object(out: &mut Out, ctx: &mut Ctx, obj: &Object, key: Option<Key>, top: bool) {
-    write_key(out, ctx, key, obj);
-    if is_ident_top(ctx, top) {
-        if ctx.compact() {
-            out.push(b'{');
-        } else {
-            out.extend_from_slice(b"{\n");
-        }
-        ctx.indent += 1;
-    }
-
-    let Object::Map(m) = obj else { return };
-    let mut first = true;
-    if ctx.kind == EmitterKind::Config {
-        // CONFIG keeps every value of a multi-value key on its own line, but
-        // the key's values are grouped at the key's first occurrence.
-        for values in grouped_entries(m) {
-            for (k, v) in values {
-                emit_elt(out, ctx, v, first, Some(k), false);
-                first = false;
-            }
-        }
-    } else {
-        for values in grouped_entries(m) {
-            if values.len() > 1 {
-                // Implicit array from a repeated key.
-                if !first {
-                    write_implicit_separator(out, ctx);
-                }
-                if !ctx.compact() {
-                    write_indent(out, ctx.indent);
-                }
-                let chain: Vec<&Object> = values.iter().map(|(_, v)| *v).collect();
-                emit_start_array(out, ctx, values[0].1, Some(values[0].0), Some(&chain));
-                emit_end_array(out, ctx, values[0].1, false);
-            } else {
-                emit_elt(out, ctx, values[0].1, first, Some(values[0].0), false);
-            }
-            first = false;
-        }
-    }
-}
-
 /// Mirror C's `ucl_emitter_common_end_object`.
 fn emit_end_object(out: &mut Out, ctx: &mut Ctx, obj: &Object, top: bool) {
     if is_ident_top(ctx, top) {
@@ -317,42 +416,6 @@ fn emit_end_object(out: &mut Out, ctx: &mut Ctx, obj: &Object, top: bool) {
         }
     }
     finish_object(out, ctx, obj, top, false);
-}
-
-/// Mirror C's `ucl_emitter_common_start_array`. When `chain` is `Some`, the
-/// array is the implicit multi-value key chain headed by `obj`; like C, a
-/// chain whose head is an explicit array emits only that array's elements.
-fn emit_start_array(
-    out: &mut Out,
-    ctx: &mut Ctx,
-    obj: &Object,
-    key: Option<Key>,
-    chain: Option<&[&Object]>,
-) {
-    write_key(out, ctx, key, obj);
-    if ctx.compact() {
-        out.push(b'[');
-    } else {
-        out.extend_from_slice(b"[\n");
-    }
-    ctx.indent += 1;
-
-    let mut first = true;
-    match (obj, chain) {
-        (Object::Array(arr), _) => {
-            for v in arr {
-                emit_elt(out, ctx, v, first, None, false);
-                first = false;
-            }
-        }
-        (_, Some(chain)) => {
-            for v in chain {
-                emit_elt(out, ctx, v, first, None, false);
-                first = false;
-            }
-        }
-        (_, None) => {}
-    }
 }
 
 /// Mirror C's `ucl_emitter_common_end_array`.

@@ -33,79 +33,88 @@ const MP_ARRAY32: u8 = 0xdd;
 const MP_MAP16: u8 = 0xde;
 const MP_MAP32: u8 = 0xdf;
 
-/// Encode an object into MessagePack bytes.
-pub fn encode_value(obj: &Object, out: &mut Vec<u8>) {
-    match obj {
-        Object::Null => out.push(MP_NIL),
-        Object::Boolean(b) => {
-            out.push(if *b { MP_TRUE } else { MP_FALSE });
-        }
-        Object::Integer(i) => encode_int(*i, out),
-        Object::Float(fl) => {
-            out.push(MP_FLOAT64);
-            out.extend_from_slice(&fl.inner().to_be_bytes());
-        }
-        Object::String(s) | Object::SquotedString(s) | Object::MultilineString(s) => {
-            encode_str(s, out)
-        }
-        Object::Binary(b) => {
-            // ucl_emitter_print_binary_string_msgpack
-            if b.len() <= 0xff {
-                out.extend_from_slice(&[MP_BIN8, b.len() as u8]);
-            } else if b.len() <= 0xffff {
-                out.push(MP_BIN16);
-                out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            } else {
-                out.push(MP_BIN32);
-                out.extend_from_slice(&(b.len() as u32).to_be_bytes());
-            }
-            out.extend_from_slice(b);
-        }
-        Object::Array(arr) => {
-            if arr.len() < 16 {
-                out.push(0x90 | arr.len() as u8);
-            } else if arr.len() < 65536 {
-                out.push(MP_ARRAY16);
-                out.extend_from_slice(&(arr.len() as u16).to_be_bytes());
-            } else {
-                out.push(MP_ARRAY32);
-                out.extend_from_slice(&(arr.len() as u32).to_be_bytes());
-            }
-            for v in arr {
-                encode_value(v, out);
-            }
-        }
-        Object::Map(m) => {
-            // C's msgpack emitter encodes the map header using the total
-            // number of stored values (including duplicate keys) but then
-            // writes only the first value for each key.
-            let mut seen = HashSet::new();
-            let mut kv: Vec<(&Vec<u8>, &Object)> = Vec::new();
-            let caseless = m.is_caseless();
-            for (k, v) in m.entries() {
-                let norm = if caseless {
-                    k.to_ascii_lowercase()
-                } else {
-                    k.clone()
-                };
-                if seen.insert(norm) {
-                    kv.push((k, v));
+/// Encode an object into MessagePack bytes iteratively so deeply nested trees
+/// never overflow the call stack.
+pub fn encode_value(root: &Object, out: &mut Vec<u8>) {
+    enum Item<'a> {
+        Key(&'a [u8]),
+        Val(&'a Object),
+    }
+    let mut stack: Vec<Item<'_>> = vec![Item::Val(root)];
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Key(k) => encode_str(k, out),
+            Item::Val(obj) => match obj {
+                Object::Null => out.push(MP_NIL),
+                Object::Boolean(b) => out.push(if *b { MP_TRUE } else { MP_FALSE }),
+                Object::Integer(i) => encode_int(*i, out),
+                Object::Float(fl) => {
+                    out.push(MP_FLOAT64);
+                    out.extend_from_slice(&fl.inner().to_be_bytes());
                 }
-            }
-            let n = m.len();
-            if n < 16 {
-                out.push(0x80 | n as u8);
-            } else if n < 65536 {
-                out.push(MP_MAP16);
-                out.extend_from_slice(&(n as u16).to_be_bytes());
-            } else {
-                out.push(MP_MAP32);
-                out.extend_from_slice(&(n as u32).to_be_bytes());
-            }
-            for (k, v) in kv {
-                encode_str(k, out);
-                encode_value(v, out);
-            }
+                Object::String(s) | Object::SquotedString(s) | Object::MultilineString(s) => {
+                    encode_str(s, out)
+                }
+                Object::Binary(b) => {
+                    // ucl_emitter_print_binary_string_msgpack
+                    if b.len() <= 0xff {
+                        out.extend_from_slice(&[MP_BIN8, b.len() as u8]);
+                    } else if b.len() <= 0xffff {
+                        out.push(MP_BIN16);
+                        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                    } else {
+                        out.push(MP_BIN32);
+                        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+                    }
+                    out.extend_from_slice(b);
+                }
+                Object::Array(arr) => {
+                    if arr.len() < 16 {
+                        out.push(0x90 | arr.len() as u8);
+                    } else if arr.len() < 65536 {
+                        out.push(MP_ARRAY16);
+                        out.extend_from_slice(&(arr.len() as u16).to_be_bytes());
+                    } else {
+                        out.push(MP_ARRAY32);
+                        out.extend_from_slice(&(arr.len() as u32).to_be_bytes());
+                    }
+                    for v in arr.iter().rev() {
+                        stack.push(Item::Val(v));
+                    }
+                }
+                Object::Map(m) => {
+                    // C's msgpack emitter encodes the map header using the total
+                    // number of stored values (including duplicate keys) but then
+                    // writes only the first value for each key.
+                    let mut seen = HashSet::new();
+                    let mut kv: Vec<(&Vec<u8>, &Object)> = Vec::new();
+                    let caseless = m.is_caseless();
+                    for (k, v) in m.entries() {
+                        let norm = if caseless {
+                            k.to_ascii_lowercase()
+                        } else {
+                            k.clone()
+                        };
+                        if seen.insert(norm) {
+                            kv.push((k, v));
+                        }
+                    }
+                    let n = m.len();
+                    if n < 16 {
+                        out.push(0x80 | n as u8);
+                    } else if n < 65536 {
+                        out.push(MP_MAP16);
+                        out.extend_from_slice(&(n as u16).to_be_bytes());
+                    } else {
+                        out.push(MP_MAP32);
+                        out.extend_from_slice(&(n as u32).to_be_bytes());
+                    }
+                    for (k, v) in kv.into_iter().rev() {
+                        stack.push(Item::Val(v));
+                        stack.push(Item::Key(k.as_slice()));
+                    }
+                }
+            },
         }
     }
 }
@@ -893,7 +902,7 @@ fn decode_map(cur: &mut MpCursor, n: usize) -> Option<Object> {
         let k = decode_from(cur)?;
         let v = decode_from(cur)?;
         match k {
-            Object::String(s) => map.insert(s, v),
+            Object::String(ref s) => map.insert(s.as_slice(), v),
             _ => return None,
         }
     }

@@ -3,11 +3,16 @@
 //! Each shape is measured at n and 8n with n chosen to require at least 5 ms
 //! of parse work. The expected bound is t(8n) <= 32 * t(n). The variable
 //! expansion shape is currently super-linear and is pinned as finding 39.
+//!
+//! Host speed: when n reaches its cap still under the 5 ms floor, n and 8n are
+//! both timed as the sum of k runs, k doubling until the n sum meets the floor,
+//! so a fast host never accepts a sub-floor timing and the ratio keeps its meaning.
 
 #![forbid(unsafe_code)]
 
 use libucl_rs::parser::Parser;
 use std::hint::black_box;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
@@ -111,22 +116,42 @@ fn measure_once(vars: &[(String, String)], input: &[u8]) -> Duration {
     elapsed
 }
 
-fn best_time(vars: &[(String, String)], input: &[u8], repeats: usize) -> Duration {
-    let mut best = Duration::MAX;
-    for _ in 0..repeats {
-        let elapsed = measure_once(vars, input);
-        if elapsed < best {
-            best = elapsed;
+const FLOOR: Duration = Duration::from_millis(5);
+const MAX_BATCH: usize = 1 << 16;
+
+/// Best of `repeats` timings, each the sum of `batch` parses.
+fn best_time(vars: &[(String, String)], input: &[u8], batch: usize, repeats: usize) -> Duration {
+    (0..repeats)
+        .map(|_| {
+            (0..batch)
+                .map(|_| measure_once(vars, input))
+                .sum::<Duration>()
+        })
+        .min()
+        .unwrap()
+}
+
+/// Doubles `batch` from 1 until the n timing meets FLOOR; 8n uses the same batch.
+fn time_at_floor(vars: &[(String, String)], input: &[u8]) -> (usize, Duration) {
+    let mut batch = 1;
+    loop {
+        let t = best_time(vars, input, batch, 3);
+        if t >= FLOOR {
+            return (batch, t);
         }
+        assert!(
+            batch < MAX_BATCH,
+            "batch {batch} still under {FLOOR:?}: timer broken?"
+        );
+        batch *= 2;
     }
-    best
 }
 
 fn calibrated(shape: Shape) -> (usize, Vec<(String, String)>, Vec<u8>) {
     let mut n = shape.initial_n();
     loop {
         let (vars, input) = shape.build(n);
-        let elapsed = best_time(&vars, &input, 2);
+        let elapsed = best_time(&vars, &input, 1, 2);
         if elapsed >= Duration::from_millis(6) || n >= shape.max_n() {
             return (n, vars, input);
         }
@@ -134,22 +159,28 @@ fn calibrated(shape: Shape) -> (usize, Vec<(String, String)>, Vec<u8>) {
     }
 }
 
+/// The timing tests share one lock: run in parallel they load each other and
+/// skew t(8n)/t(n) (az1 loaded, 2 threads: up to 37.8; serial: at most 18.9).
+static TIMING: Mutex<()> = Mutex::new(());
+
 fn run_linear_shape(shape: Shape) {
+    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
     let (n, vars, input) = calibrated(shape);
-    let t_n = best_time(&vars, &input, 3);
+    let (batch, t_n) = time_at_floor(&vars, &input);
     assert!(
-        t_n >= Duration::from_millis(5),
+        t_n >= FLOOR,
         "{}: n={n} must require at least 5ms, got {:.3}ms",
         shape.name(),
         t_n.as_secs_f64() * 1e3
     );
     let (vars_8n, input_8n) = shape.build(n * 8);
-    let t_8n = best_time(&vars_8n, &input_8n, 3);
+    let t_8n = best_time(&vars_8n, &input_8n, batch, 3);
     let ratio = t_8n.as_secs_f64() / t_n.as_secs_f64();
     println!(
-        "bounded-work shape={} n={} t_n_us={:.0} t_8n_us={:.0} ratio={:.2}",
+        "bounded-work shape={} n={} batch={} t_n_us={:.0} t_8n_us={:.0} ratio={:.2}",
         shape.name(),
         n,
+        batch,
         t_n.as_secs_f64() * 1e6,
         t_8n.as_secs_f64() * 1e6,
         ratio
